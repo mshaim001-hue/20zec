@@ -15,7 +15,8 @@ const check = (ok, message) => { if (!ok) throw Error('zcash-devtool: ' + messag
 const datadir = value => typeof value === 'string' && isAbsolute(value);
 
 export function createDevtoolSender({cli,walletDir,identity,journalDir,maxSendZat=6_000_000,
-  enabled=false,autoSync=false,maxReadLagBlocks=0,run=exec}={}) {
+  enabled=false,mode="orchard-pczt",autoSync=false,maxReadLagBlocks=0,run=exec}={}) {
+  check(['orchard-pczt','ironwood-wallet-send'].includes(mode), 'invalid send mode');
   const reader=createDevtoolReader({cli,walletDir,maxReadLagBlocks,run});
   check(datadir(identity) && datadir(journalDir), 'explicit local identity and journal paths are required');
   check(Number.isSafeInteger(maxSendZat) && maxSendZat>=1000 && maxSendZat<=50_000_000, 'invalid Testnet spend cap');
@@ -29,7 +30,7 @@ export function createDevtoolSender({cli,walletDir,identity,journalDir,maxSendZa
   const wallet=['wallet','--wallet-dir',walletDir], pczt=['pczt','--wallet-dir',walletDir];
   async function cmd(args,kind) {
     try {
-      return await run(cli,args,{timeout:kind==='prove'||kind==='sync'?180000:30000,
+      return await run(cli,args,{timeout:kind==='prove'||kind==='sync'||kind.startsWith('broadcast')?180000:30000,
         killSignal:'SIGKILL',maxBuffer:256*1024,
         env:{HOME:process.env.HOME??'/',PATH:'/usr/local/bin:/usr/bin:/bin',RUST_LOG:'off'}});
     } catch {
@@ -62,7 +63,7 @@ export function createDevtoolSender({cli,walletDir,identity,journalDir,maxSendZa
   async function ready() {
     check((await status()).synced,'wallet not fully scanned');
   }
-  async function preflight(transfer, dir) {
+  async function validateTransfer(transfer) {
     check(transfer && UA.test(transfer.address??'') && MEMO.test(transfer.memo??'') &&
       Number.isSafeInteger(transfer.amountZat) && transfer.amountZat>0 &&
       transfer.amountZat<=maxSendZat && (!transfer.memo.startsWith('20zec:anchor:') || transfer.amountZat<=1000),
@@ -70,6 +71,9 @@ export function createDevtoolSender({cli,walletDir,identity,journalDir,maxSendZa
     await ready();
     const dest=await reader.validateAddress(transfer.address);
     check(!transfer.memo.startsWith('20zec:anchor:') || dest.owned===true,'anchor must pay this wallet');
+  }
+  async function preflight(transfer, dir) {
+    await validateTransfer(transfer);
     const base=join(dir,'plan.pczt'),proof=join(dir,'proved.pczt'),signed=join(dir,'signed.pczt');
     await cmd([...pczt,'create','--from-pool','orchard','--address',transfer.address,'--value',
       String(transfer.amountZat),'--memo',transfer.memo,'--output',base],'create');
@@ -79,6 +83,35 @@ export function createDevtoolSender({cli,walletDir,identity,journalDir,maxSendZa
     const final=inspectPrepared((await cmd([...pczt,'inspect','--network','test',signed],'inspect signed')).stdout,transfer);
     check(checked===final,'transaction changed while proving or signing');
     return {txid:final,signed};
+  }
+  function parseTaz(value) {
+    const found=/^\s*(\d+)\.(\d{8}) TAZ\s*$/.exec(value);
+    if (!found) return NaN;
+    return Number(found[1])*100_000_000+Number(found[2]);
+  }
+  async function ironwoodPreflight(transfer) {
+    await validateTransfer(transfer);
+    const args=['--from-pool','ironwood','--target-note-count','1','--address',transfer.address,
+      '--value',String(transfer.amountZat)];
+    const {stdout}=await cmd([...wallet,'propose',...args],'Ironwood proposal');
+    const lines=stdout.trim().split(/\r?\n/);
+    const get=(re)=>{
+      const matches=lines.map(line=>re.exec(line)).filter(Boolean);
+      return matches.length===1 ? matches[0] : null;
+    };
+    const pay=get(/^        \[0\] -> (utest1[a-z0-9]+)$/);
+    const declared=get(/^            Amount: (.*)$/);
+    const fee=parseTaz(get(/^      Fee: (.*)$/)?.[1]??'');
+    check(lines[0]==='Proposal:' && get(/^  Steps \(1\):$/) && get(/^      Shielding: false$/) &&
+      get(/^      Payments \(1\):$/) && pay?.[1]===transfer.address &&
+      parseTaz(declared?.[1]??'')===transfer.amountZat &&
+      get(/^            Pool: Ironwood$/i) &&
+      get(/^      Shielded inputs \([1-9]\d*\) at anchor height [1-9]\d*:$/) &&
+      lines.some(line=>/^        - Ironwood [a-f0-9]{64}:\d+  /i.test(line)) &&
+      !lines.some(line=>/Transparent inputs|Prior step inputs|\[ephemeral\]|^        - (?:Sapling|Orchard|Transparent)\b/i.test(line)) &&
+      Number.isSafeInteger(fee) && fee>0 && fee<=100_000,
+      'expected one Ironwood-only Testnet payment with bounded fee');
+    return {args,fee};
   }
   function writeIntent(file, txid) {
     const fd=openSync(file,'wx',0o600);
@@ -92,6 +125,10 @@ export function createDevtoolSender({cli,walletDir,identity,journalDir,maxSendZa
     return (async()=>{try{return await fn(dir);}finally{rmSync(dir,{recursive:true,force:true});}})();
   }
   async function prepareShielded(transfer) {
+    if(mode==='ironwood-wallet-send') {
+      const {fee}=await ironwoodPreflight(transfer);
+      return {proposed:true,sent:false,feeZat:fee};
+    }
     return withScratch(async dir=>({txid:(await preflight(transfer,dir)).txid,sent:false}));
   }
   async function newOrchardAddress() {
@@ -110,6 +147,22 @@ export function createDevtoolSender({cli,walletDir,identity,journalDir,maxSendZa
     return withScratch(async dir=>{
       try { lstatSync(file); check(false,'already attempted; reconcile by wallet memo'); }
       catch(e) {if(e.code!=='ENOENT')throw e;}
+      if(mode==='ironwood-wallet-send') {
+        const {args}=await ironwoodPreflight(transfer);
+        // wallet send stores its transaction locally and then submits it.
+        // Preflight is a proposal, not a signed TX. Persist the memo-keyed
+        // intent before invoking it; an ambiguous result is never retried.
+        await reader.status();
+        writeIntent(file,'pending: recover through exact wallet memo');
+        const {stdout}=await cmd([...wallet,'send','--identity',identity,...args,'--memo',transfer.memo],
+          'broadcast; never retry automatically');
+        const lines=stdout.trim().split(/\r?\n/);
+        const markers=lines.filter(line=>/^Sending \d+ transaction\(s\)\.\.\.$/.test(line));
+        const txid=lines.at(-1);
+        check(markers.length===1 && lines.at(-2)==='Sending 1 transaction(s)...' && TXID.test(txid??''),
+          'broadcast acknowledgement is ambiguous; reconcile by wallet memo');
+        return txid;
+      }
       const {txid,signed}=await preflight(transfer,dir);
       // Verify the same configured wallet is still on the Testnet server;
       // don't require a perfect tip match again as proving may take seconds.

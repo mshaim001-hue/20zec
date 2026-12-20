@@ -69,3 +69,14 @@ are calculated only from the **fully scanned local height**, never the newer tip
 On an ambiguous send, reconcile by the exact memo and recorded txid. Don't
 delete the journal or resubmit. An isolated confirmed payment requires a
 separate payer and the prize requires the winner's own Testnet destination.
+
+### Ironwood-only test wallet
+Set ZCASH_DEVTOOL_SEND_MODE=ironwood-wallet-send in both preflight and server.
+With this mode the preflight runs wallet propose only: it checks a single
+Ironwood-funded Testnet transfer, exact recipient/amount and fee cap. It does not
+produce a signed transaction or a txid. When explicitly enabled, the server
+records the intent and uses wallet send once with Ironwood inputs, no transparent
+funding, and the exact memo. This built-in sender creates and stores the
+transaction before submission; the app does not automatically repeat it.
+Use the saved reference and wallet-decrypted outgoing memo to reconcile any
+ambiguous result; don't clear the journal. Prepare-only success isn't a broadcast.

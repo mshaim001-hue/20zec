@@ -165,6 +165,7 @@ async function main() {
   const wallet=devtoolEnabled ? createLightwallet({
     driver:createDevtoolSender({cli:process.env.ZCASH_DEVTOOL_CLI,walletDir:process.env.ZCASH_DEVTOOL_WALLET_DIR,
       identity:process.env.ZCASH_DEVTOOL_IDENTITY_FILE,journalDir:process.env.ZCASH_DEVTOOL_JOURNAL,
+      mode:process.env.ZCASH_DEVTOOL_SEND_MODE??'orchard-pczt',
       enabled:process.env.ZCASH_DEVTOOL_BROADCAST_APPROVED==='1',autoSync:process.env.ZCASH_DEVTOOL_AUTO_SYNC==='1',
       maxSendZat:maxPayoutZat,maxReadLagBlocks}),
     minConfirmations:integer('ZECD_MIN_CONFIRMATIONS',2),payoutEnabled,anchorEnabled,maxPayoutZat,maxReadLagBlocks,
