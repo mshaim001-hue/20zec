@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { normalizeSecret } from './overpay.mjs';
+import { normalizeSecret, SECRET_CATEGORIES } from './overpay.mjs';
 
 const digest = (input) => createHash('sha256').update(input, 'utf8').digest('hex');
 export const commitmentFor = (secret, salt) => digest(secret + salt);
@@ -77,13 +77,15 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
     const invoice = p?.invoiceId ? state.invoices[p.invoiceId] : null;
     return {
       vault: v ? { id:v.id, commitment:v.commitment, bountyZat:v.bountyZat, seedZat:v.seedZat,
-        status:v.status, anchorStatus:v.anchor?.status ?? null, anchorTxid:v.anchor?.txid ?? null } : null,
-      player: p ? { questionsLeft:p.questionsLeft, guessesLeft:p.guessesLeft, clues:p.clues, lastGuessCorrect:p.lastGuessCorrect ?? null } : emptyPlayer(),
+        status:v.status, anchorStatus:v.anchor?.status ?? null, anchorTxid:v.anchor?.txid ?? null,
+        category:v.category ?? null, generationProvider:v.generationProvider ?? null } : null,
+      player: p ? { questionsLeft:p.questionsLeft, guessesLeft:p.guessesLeft, clues:p.clues, lastGuessCorrect:p.lastGuessCorrect ?? null, lastGuessProvider:p.lastGuessProvider ?? null } : emptyPlayer(),
       invoice: invoice ? { id:invoice.id, uri:invoice.uri, amountZat:invoice.amountZat,
         qr:invoice.qr, status:invoice.status, expiresAt:invoice.expiresAt } : null,
       lastReveal: state.lastReveal,
-      ledger: { ...state.total, nominalPackUsdMicros, projectedMarginUsdMicros:
-        state.total.receivedZat / packZat * (nominalPackUsdMicros / 5) - state.total.billedUsdMicros },
+      ledger: { ...state.total, nominalPackUsdMicros, directInferenceUsed:state.directInferenceUsed === true,
+        projectedMarginUsdMicros:state.directInferenceUsed ? null :
+          state.total.receivedZat / packZat * (nominalPackUsdMicros / 5) - state.total.billedUsdMicros },
       available: { inference: !!overpay, wallet: !!wallet, payout: !!wallet && payoutEnabled, anchor: !!wallet && anchorEnabled },
     };
   }
@@ -102,13 +104,27 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
   async function inference(method, input) {
     expect(overpay, 'Overpay credits are not connected.', 503);
     try {
-      const result = await overpay[method](input);
+      const result = await overpay[method]({...input, beforeFallback: () => {
+        const id = input.requestId;
+        // Requests are valid for at most ttl. Keep the active dispatch marker
+        // through retries and restarts without persisting model output.
+        const time = now();
+        expect(!Object.hasOwn(state.fallbackAttempts ?? {}, id),
+          'The backup request was already sent. Operator review is required before retrying.', 503);
+        mutate(s => {
+          s.fallbackAttempts = Object.fromEntries(Object.entries(s.fallbackAttempts ?? {})
+            .filter(([,started]) => time - started <= ttl));
+          s.fallbackAttempts[id] = time;
+          s.directInferenceUsed = true;
+        });
+      }});
       bill(result.receipt);
-      return result;
+      const provider = result.provider === 'openai' ? 'openai' : result.provider === 'overpay' || result.receipt ? 'overpay' : null;
+      return {...result, provider};
     } catch (error) {
       if (error.receipt) bill(error.receipt);
       if (error instanceof GameError) throw error;
-      const failure = new GameError('Overpay did not return a usable response. Try again after a moment.', 502);
+      const failure = new GameError('The keeper did not return a usable response. Try again after a moment.', 502);
       failure.cause = error;
       throw failure;
     }
@@ -121,7 +137,7 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
     if (!state.opening) mutate(s => { s.opening = { id: randomUUID(), start: now() }; });
     const { id, start } = state.opening;
     if (now() - start > ttl) throw new GameError('Vault setup requires operator reconciliation.', 503);
-    const { secret } = await inference('generateSecret', { requestId: id, previousSecret });
+    const { secret, category, provider } = await inference('generateSecret', { requestId: id, previousSecret });
     let validSecret;
     try { validSecret = normalizeSecret(secret); }
     catch { throw new GameError('The guardian did not produce a valid secret.', 502); }
@@ -131,6 +147,7 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
     const vaultId = state.nextId;
     mutate(s => {
       s.vault = { id:s.nextId++, commitment:commitmentFor(validSecret, salt),
+        category:SECRET_CATEGORIES.includes(category) ? category : null, generationProvider:provider,
         status:'anchoring', bountyZat:previous?.status === 'paid' ? previous.seedZat : initialBountyZat, seedZat:0,
         anchor:{ id:randomUUID(), status:'pending', dispatch:'ready', txid:null }, payout:null };
       s.opening = null;
@@ -314,9 +331,9 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
     if (!pending) mutate(s => { s.players[owner].pendingQuestion = { question:q, id:randomUUID(), start:now() }; });
     const operation = state.players[owner].pendingQuestion;
     expect(now() - operation.start <= ttl, 'The inference order needs operator reconciliation.');
-    let answer;
+    let answer, provider;
     try {
-      ({ answer } = await inference('answerQuestion', { requestId:operation.id, secret:secretFor(v).secret, question:q }));
+      ({ answer, provider } = await inference('answerQuestion', { requestId:operation.id, secret:secretFor(v).secret, question:q }));
       expect(['YES','NO','INVALID'].includes(answer), 'The guardian did not give a yes/no answer.', 502);
     } catch (e) {
       // A documented delivered-invalid response is terminal; do not debit the pack.
@@ -326,7 +343,7 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
     mutate(s => {
       const p = s.players[owner];
       p.questionsLeft--;
-      p.clues.push({ question:q, answer });
+      p.clues.push({ question:q, answer, ...(provider ? {provider} : {}) });
       delete p.pendingQuestion;
     });
   }
@@ -352,9 +369,9 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
     const op = state.players[owner].pendingGuess;
     expect(now() - op.start <= ttl, 'The inference order needs operator reconciliation.');
     const parts = secretFor(v);
-    let correct;
+    let correct, provider;
     try {
-      ({ correct } = await inference('judgeGuess', { requestId:op.id, secret:parts.secret, guess:value }));
+      ({ correct, provider } = await inference('judgeGuess', { requestId:op.id, secret:parts.secret, guess:value }));
     } catch (error) {
       if (error.cause?.receipt) mutate(s => { delete s.players[owner].pendingGuess; });
       throw error;
@@ -364,6 +381,7 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
       const p = s.players[owner];
       p.guessesLeft--;
       p.lastGuessCorrect = correct;
+      p.lastGuessProvider = provider;
       delete p.pendingGuess;
       if (correct) {
         s.vault.status = 'payout_pending';

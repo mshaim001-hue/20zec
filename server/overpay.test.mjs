@@ -26,10 +26,11 @@ function api(responses, options) {
 test('places one capped idempotent order and polls until delivery', async () => {
   const {client,calls} = api([
     json({data:{id,fulfillment_status:'processing'},payment:{status:'fully_paid',amount_redeemed_cents:25}},201),
-    json(ready('{"secret":"Sundial"}')),
+    json(ready('{"secret":"Sundial","category":"OBJECT"}')),
   ]);
   const out = await client.generateSecret({requestId:'20zec-vault-1'});
   assert.equal(out.secret, 'Sundial');
+  assert.equal(out.category, 'OBJECT');
   assert.deepEqual(out.receipt,{orderId:id,model:'openai/gpt-5-mini',promptTokens:120,completionTokens:20,totalTokens:140,billedUsdMicros:123});
   assert.equal(calls[0].url, 'https://overpay.com/api/v1/orders');
   assert.equal(calls[0].init.headers['Idempotency-Key'],'20zec-vault-1');
@@ -103,14 +104,14 @@ test('rejects unexpected answer taxonomy without exposing model text', async () 
 });
 
 test('respects tighter token limits and supports delivered JSON without a redundant error flag',async()=>{
-  const {client,calls}=api([json(ready('```json\n{"secret":"Sundial"}\n```',{error:undefined}))],{maxTokens:256});
+  const {client,calls}=api([json(ready('```json\n{"secret":"Sundial","category":"OBJECT"}\n```',{error:undefined}))],{maxTokens:256});
   assert.equal((await client.generateSecret({requestId:'vault-limit'})).secret,'Sundial');
   assert.equal(JSON.parse(JSON.parse(calls[0].init.body).buyer_note).max_tokens,256);
   assert.throws(()=>api([],{maxTokens:1025}),{code:'invalid_max_tokens'});
 });
 
 test('empty or explicit provider errors cannot advance the vault',async()=>{
-  for (const [description,error] of [['',undefined],['{"secret":"Sundial"}',true]]) {
+  for (const [description,error] of [['',undefined],['{"secret":"Sundial","category":"OBJECT"}',true]]) {
     const {client}=api([json(ready(description,{error}))]);
     await assert.rejects(client.generateSecret({requestId:'vault-empty'}),e=>e.code==='inference_failed'&&e.receipt.billedUsdMicros===123);
   }
@@ -119,7 +120,7 @@ test('empty or explicit provider errors cannot advance the vault',async()=>{
 test('uses a distinct idempotency key only after an upstream rejection confirmed fully refunded',async()=>{
   const reject={data:{id,fulfillment_status:'rejected',refund_status:'refunded',captured_cents:0,rejection:{reason_code:'upstream_unavailable'}}};
   const fallback={model:'meta-llama/llama-3.3-70b-instruct',maxTokens:128,promptOnly:true};
-  let h=api([json(reject),json(ready('{"secret":"Sundial"}'))],{fallbacks:[fallback]});
+  let h=api([json(reject),json(ready('{"secret":"Sundial","category":"OBJECT"}'))],{fallbacks:[fallback]});
   assert.equal((await h.client.generateSecret({requestId:'vault-fallback'})).secret,'Sundial');
   assert.equal(h.calls[0].init.headers['Idempotency-Key'],'vault-fallback');
   assert.equal(h.calls[1].init.headers['Idempotency-Key'],'vault-fallback:route-1');

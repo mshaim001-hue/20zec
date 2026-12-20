@@ -5,6 +5,7 @@ import { resolve, extname, dirname } from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
 import { createGame, GameError } from './game.mjs';
 import { createOverpay } from './overpay.mjs';
+import { createOpenAI, withOpenAIFallback } from './openai-fallback.mjs';
 import { createTestnetWallet } from './zcash-wallet.mjs';
 
 const types = { '.html':'text/html; charset=utf-8', '.js':'text/javascript; charset=utf-8',
@@ -138,11 +139,19 @@ async function main() {
       ? overpay.recoverUnusedGeneration({unusedOrderId,retiredOrderId})
       : ordinary(input);
   }
+  const openaiKey = overpay && process.env.OPENAI_FALLBACK_ENABLED === '1'
+    ? await secret('OPENAI_API_KEY') : null;
+  if (process.env.OPENAI_FALLBACK_ENABLED === '1' && !openaiKey) {
+    throw Error('OpenAI fallback is enabled but Overpay or the server-only OpenAI key is missing.');
+  }
+  const inference = withOpenAIFallback(overpay, openaiKey
+    ? createOpenAI({apiKey:openaiKey, model:process.env.OPENAI_FALLBACK_MODEL,
+      reasoningEffort:process.env.OPENAI_FALLBACK_REASONING_EFFORT}) : null);
   const wallet=walletURL ? createTestnetWallet({url:walletURL,username:await secret('ZECD_RPC_USERNAME'),
     password:await secret('ZECD_RPC_PASSWORD'),minConfirmations:integer('ZECD_MIN_CONFIRMATIONS',2),
     payoutEnabled,maxPayoutZat,anchorEnabled,anchorAddress:process.env.ZECD_ANCHOR_ADDRESS,
     anchorAmountZat:integer('ZECD_ANCHOR_AMOUNT_ZAT',1000),maxAnchorZat:integer('ZECD_MAX_ANCHOR_ZAT',1000)}) : null;
-  const game=createGame({dbPath,overpay,wallet,payoutEnabled,anchorEnabled,maxPayoutZat,
+  const game=createGame({dbPath,overpay:inference,wallet,payoutEnabled,anchorEnabled,maxPayoutZat,
     packZat:integer('QUESTION_PACK_ZAT',1_000_000),initialBountyZat:integer('INITIAL_BOUNTY_ZAT',5_000_000),
     nominalPackUsdMicros:integer('NOMINAL_PACK_USD_MICROS',2_000_000),
     qrFor:async (uri)=>(await import('qrcode')).default.toDataURL(uri,{errorCorrectionLevel:'M',margin:4,width:300})});
