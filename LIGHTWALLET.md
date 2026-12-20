@@ -80,3 +80,10 @@ funding, and the exact memo. This built-in sender creates and stores the
 transaction before submission; the app does not automatically repeat it.
 Use the saved reference and wallet-decrypted outgoing memo to reconcile any
 ambiguous result; don't clear the journal. Prepare-only success isn't a broadcast.
+
+Compact scan alone does not guarantee decrypted incoming memos. In opted-in
+auto-sync mode the server uses wallet sync --enhance; when history is queried
+while already synced it also services any outstanding wallet enhance requests,
+throttled to at most one refresh per 15 seconds. Any refresh failure leaves
+payment uncredited and does not trigger another payment. This updates the
+local wallet database only; it does not sign or send transactions.

@@ -30,7 +30,7 @@ export function createDevtoolSender({cli,walletDir,identity,journalDir,maxSendZa
   const wallet=['wallet','--wallet-dir',walletDir], pczt=['pczt','--wallet-dir',walletDir];
   async function cmd(args,kind) {
     try {
-      return await run(cli,args,{timeout:kind==='prove'||kind==='sync'||kind.startsWith('broadcast')?180000:30000,
+      return await run(cli,args,{timeout:kind==='prove'||kind==='sync'||kind==='enhance'||kind.startsWith('broadcast')?180000:30000,
         killSignal:'SIGKILL',maxBuffer:256*1024,
         env:{HOME:process.env.HOME??'/',PATH:'/usr/local/bin:/usr/bin:/bin',RUST_LOG:'off'}});
     } catch {
@@ -50,15 +50,31 @@ export function createDevtoolSender({cli,walletDir,identity,journalDir,maxSendZa
     check(ids.length===1,'missing or ambiguous pre-broadcast txid');
     return ids[0];
   }
-  let lastSync=0;
+  const refreshIntervalMs=15_000;
+  let lastSync=0, lastEnhance=0;
   async function status() {
     let s=await reader.status();
-    if (autoSync && !s.synced && Date.now()-lastSync>=15000) {
+    if (autoSync && !s.synced && Date.now()-lastSync>=refreshIntervalMs) {
       lastSync=Date.now();
-      await cmd([...wallet,'sync'],'sync');
+      await cmd([...wallet,'sync','--enhance'],'sync');
+      lastEnhance=Date.now();
       s=await reader.status();
     }
     return s;
+  }
+  async function transfers(query) {
+    if (autoSync) {
+      await ready();
+      // A compact scan can see a note without its decrypted memo. Even when
+      // already at tip, service outstanding enhancement requests before
+      // looking up a payment. Bound refresh frequency for repeated checks.
+      if (Date.now()-lastEnhance>=refreshIntervalMs) {
+        lastEnhance=Date.now();
+        await cmd([...wallet,'enhance'],'enhance');
+        lastEnhance=Date.now();
+      }
+    }
+    return reader.transfers(query);
   }
   async function ready() {
     check((await status()).synced,'wallet not fully scanned');
@@ -175,5 +191,5 @@ export function createDevtoolSender({cli,walletDir,identity,journalDir,maxSendZa
       return txid;
     });
   }
-  return {...reader, status, newOrchardAddress, prepareShielded, sendShielded, shieldedOnly:true};
+  return {...reader, status, transfers, newOrchardAddress, prepareShielded, sendShielded, shieldedOnly:true};
 }

@@ -21,11 +21,12 @@ function fixture(t, options={}) {
   db.prepare('INSERT INTO addresses VALUES(?)').run(address);
   db.close();
   const calls=[];
+  let tip=options.needsSync?101:100;
   const run=async(_exe,args)=>{
     if (args[0]==='inspect') return {stderr:'Zcash address\n - Network: testnet\n - Kind: Unified Address\n - Receivers:\n   - Orchard ('+address+')\n'};
     const sub=args[3];
     calls.push(sub);
-    if (sub==='get-info') return {stdout:JSON.stringify({chain_name:options.chain??'test',chain_tip_height:100})};
+    if (sub==='get-info') return {stdout:JSON.stringify({chain_name:options.chain??'test',chain_tip_height:tip})};
     if (sub==='create') {
       assert.equal(args[args.indexOf('--from-pool')+1],'orchard');
       assert(!args.includes('--spend-transparent'));
@@ -33,6 +34,10 @@ function fixture(t, options={}) {
     }
     if (sub==='inspect') return {stdout:(options.unsafe?'1 transparent inputs\n':'')+
       '2 Ironwood actions:\n  - Output: 1000 zatoshis to '+address+'\nTxID: '+txid+'\n'};
+    if (sub==='sync') {
+      assert(args.includes('--enhance'));
+      tip=100;
+    }
     if (sub==='propose') {
       assert.equal(args[args.indexOf('--from-pool')+1],'ironwood');
       assert(!args.includes('--spend-transparent'));
@@ -57,7 +62,7 @@ function fixture(t, options={}) {
     return {stdout:''};
   };
   return {calls,sender:createDevtoolSender({cli:'/fixture/zcash-devtool',walletDir,identity,journalDir,
-    enabled:options.enabled===true,mode:options.mode,run})};
+    enabled:options.enabled===true,mode:options.mode,autoSync:options.autoSync===true,run})};
 }
 
 test('offline preparation checks effects and ID and never calls send',async t=>{
@@ -107,4 +112,21 @@ test('ambiguous Ironwood send does not trigger another wallet call',async t=>{
   await assert.rejects(f.sender.sendShielded(request),/never retry/);
   await assert.rejects(f.sender.sendShielded(request),/already attempted/);
   assert.equal(f.calls.filter(c=>c==='send').length,1);
+});
+
+test('auto sync requests full memo enrichment, and already-synced history enriches once per interval',async t=>{
+  const a=fixture(t,{autoSync:true,needsSync:true});
+  assert.equal((await a.sender.status()).synced,true);
+  assert(a.calls.includes('sync'));
+  // The fixture intentionally has no history view; ensure enhancement is not
+  // repeated after sync --enhance or between immediate read attempts.
+  await assert.rejects(a.sender.transfers({txid}),/no such table/);
+  assert(!a.calls.includes('enhance'));
+  const b=fixture(t,{autoSync:true});
+  await assert.rejects(b.sender.transfers({txid}),/no such table/);
+  await assert.rejects(b.sender.transfers({txid}),/no such table/);
+  assert.equal(b.calls.filter(c=>c==='enhance').length,1);
+  const c=fixture(t,{autoSync:false});
+  await assert.rejects(c.sender.transfers({txid}),/no such table/);
+  assert(!c.calls.includes('enhance'));
 });
