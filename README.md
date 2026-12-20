@@ -7,6 +7,7 @@
 ## 1. Team and provenance
 
 - Maxat Shaimardinov: project lead, game design and playtesting.
+- Aiman (@zhumzhumay): product feedback and playtestung.
 - Luna and Lumi are AI assistants used for implementation, testing and operations, not registered human participants.
 
 20ZEC was built as a separate project during Build Weekend, not as a fork or continuation of Zcash Trust. AI assistance was used substantially for the UI, server, wallet integration, tests, documentation and draft demo assets. The project integrates React/Vite, Node.js and SQLite, QR generation, Zcash tooling, Overpay, and an optional server-side OpenAI adapter. See the lockfile for JavaScript dependencies and [LIGHTWALLET.md](LIGHTWALLET.md) for the wallet version and integration.
