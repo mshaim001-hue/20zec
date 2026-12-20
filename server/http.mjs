@@ -127,6 +127,17 @@ async function main() {
   if((payoutEnabled || anchorEnabled) && !walletURL) throw Error('Testnet RPC is required for anchor or payout.');
   if(anchorEnabled && !process.env.ZECD_ANCHOR_ADDRESS) throw Error('Configure a wallet-owned shielded Testnet anchor address.');
   const overpay=overpayToken ? createOverpay({token:overpayToken}) : null;
+  const generationRecovery = await secret('OVERPAY_RECOVERY_REFS');
+  if (overpay && generationRecovery) {
+    const { requestId, unusedOrderId, retiredOrderId } = JSON.parse(generationRecovery);
+    if (![requestId,unusedOrderId,retiredOrderId].every(x=>typeof x==='string' && /^[A-Za-z0-9_-]{8,100}$/.test(x))) {
+      throw new Error('Invalid one-time generation recovery configuration.');
+    }
+    const ordinary=overpay.generateSecret;
+    overpay.generateSecret=(input)=>input.requestId===requestId
+      ? overpay.recoverUnusedGeneration({unusedOrderId,retiredOrderId})
+      : ordinary(input);
+  }
   const wallet=walletURL ? createTestnetWallet({url:walletURL,username:await secret('ZECD_RPC_USERNAME'),
     password:await secret('ZECD_RPC_PASSWORD'),minConfirmations:integer('ZECD_MIN_CONFIRMATIONS',2),
     payoutEnabled,maxPayoutZat,anchorEnabled,anchorAddress:process.env.ZECD_ANCHOR_ADDRESS,

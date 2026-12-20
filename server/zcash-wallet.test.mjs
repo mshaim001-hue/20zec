@@ -165,3 +165,18 @@ test('input rejects arbitrary memo fields and a reorg does not confirm anchor',a
   await assert.rejects(client.anchorStatus({...vaultAnchor,commitment:'not-a-hash',txid}),/metadata/);
   assert.deepEqual(await client.anchorStatus({...vaultAnchor,txid}),{state:'unknown',reason:'expired_or_conflicted',txid});
 });
+
+test('marks dispatch only after the wallet preflight and directly before sending', async () => {
+  let marked=0;
+  const rejected=harness({...anchorRPC,getaddressinfo:{ismine:false}},anchorOpts);
+  await assert.rejects(rejected.client.startAnchor(vaultAnchor,()=>{marked++;}),/must belong/);
+  assert.equal(marked,0);
+  const good=harness(anchorRPC,anchorOpts);
+  const result=await good.client.startAnchor(vaultAnchor,()=>{
+    assert.equal(good.transcript.at(-1)[0],'getaddressinfo');
+    marked++;
+  });
+  assert.equal(result.state,'pending');
+  assert.equal(marked,1);
+  assert.equal(good.transcript.at(-1)[0],'z_sendmany');
+});

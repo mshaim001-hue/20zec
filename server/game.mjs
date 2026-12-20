@@ -114,7 +114,7 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
     }
   }
   async function openVault() {
-    if (state.vault && state.vault.status !== 'paid') return;
+    if (state.vault && !['paid','replacement_authorized'].includes(state.vault.status)) return;
     if (!overpay || !wallet || !anchorEnabled || !payoutEnabled) return;
     const previous = state.vault;
     const previousSecret = state.lastReveal?.secret;
@@ -131,7 +131,7 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
     const vaultId = state.nextId;
     mutate(s => {
       s.vault = { id:s.nextId++, commitment:commitmentFor(validSecret, salt),
-        status:'anchoring', bountyZat:previous?.seedZat ?? initialBountyZat, seedZat:0,
+        status:'anchoring', bountyZat:previous?.status === 'paid' ? previous.seedZat : initialBountyZat, seedZat:0,
         anchor:{ id:randomUUID(), status:'pending', dispatch:'ready', txid:null }, payout:null };
       s.opening = null;
       s.players = {};
@@ -142,9 +142,11 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
     const v = state.vault;
     if (!wallet || !anchorEnabled || v?.status !== 'anchoring' || !liveSecrets.has(v.id)) return;
     if (v.anchor.dispatch === 'ready') {
-      mutate(s => { s.vault.anchor.dispatch = 'dispatching'; });
       try {
-        const dispatched = await wallet.startAnchor({ vaultId:v.id, commitment:v.commitment, anchorId:v.anchor.id });
+        const dispatched = await wallet.startAnchor(
+          { vaultId:String(v.id), commitment:v.commitment, anchorId:v.anchor.id },
+          () => mutate(s => { s.vault.anchor.dispatch = 'dispatching'; }),
+        );
         if (dispatched.state === 'failed') {
           mutate(s => { s.vault.anchor.status = 'reconcile'; s.vault.status = 'recovery_required'; });
           liveSecrets.delete(v.id);
@@ -154,17 +156,39 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
         expect(typeof opid === 'string' && opid, 'Missing anchor operation ID.', 502);
         mutate(s => { Object.assign(s.vault.anchor, { opid, status:'confirming', dispatch:'submitted' }); });
       } catch {
-        // Submission may have happened. Recover by memo, never send it twice.
+        // Before the dispatch callback, a failed preflight can safely retry.
+        // After it, recover by memo and never send twice.
         return;
       }
     }
     const active = state.vault.anchor;
-    const result = await wallet.anchorStatus({ opid:active.opid, vaultId:v.id, commitment:v.commitment,
+    const result = await wallet.anchorStatus({ opid:active.opid, vaultId:String(v.id), commitment:v.commitment,
       anchorId:active.id, txid:active.txid });
     const verifiedTxid = typeof result.txid === 'string' && /^[0-9a-f]{64}$/i.test(result.txid) ? result.txid : '';
     if (verifiedTxid && verifiedTxid !== active.txid) mutate(s => { s.vault.anchor.txid = verifiedTxid; });
     if (result.state === 'confirmed' && verifiedTxid && result.walletVerified === true) {
-      mutate(s => { s.vault.anchor.status = 'confirmed'; s.vault.status = 'open'; });
+      const recovery = state.carryover;
+      if (recovery?.status === 'pending') {
+        const invoice = state.invoices[recovery.invoiceId];
+        expect(recovery.targetVaultId === v.id && invoice?.status === 'waiting' && invoice.vaultId === recovery.sourceVaultId,
+          'Replacement receipt state needs operator reconciliation.', 503);
+        const verified = await wallet.verifyPayment({ invoice, txid:recovery.txid });
+        expect(verified.state === 'confirmed' && verified.amountZat === packZat && verified.noteId === recovery.noteId &&
+          !Object.hasOwn(state.notes, verified.noteId) && v.bountyZat + packZat / 2 <= maxPayoutZat,
+          'Replacement receipt needs operator reconciliation.', 503);
+        mutate(s => {
+          const p = s.players[invoice.owner] ??= emptyPlayer();
+          p.invoiceId = invoice.id;
+          s.invoices[invoice.id].originalVaultId = recovery.sourceVaultId;
+          s.invoices[invoice.id].vaultId = v.id;
+          creditVerified(s, invoice.owner, invoice.id, recovery.noteId);
+          s.carryover.status = 'credited';
+          s.vault.anchor.status = 'confirmed';
+          s.vault.status = 'open';
+        });
+      } else {
+        mutate(s => { s.vault.anchor.status = 'confirmed'; s.vault.status = 'open'; });
+      }
     } else if (result.state === 'failed') {
       mutate(s => { s.vault.anchor.status = 'reconcile'; s.vault.status = 'recovery_required'; });
       liveSecrets.delete(v.id);
@@ -234,20 +258,48 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
     expect(typeof note === 'string' && /^[\w:-]{1,140}$/.test(note), 'Missing unique wallet receipt.', 502);
     expect(!Object.hasOwn(state.notes, note), 'This confirmed wallet receipt has already been credited.');
     expect(v.bountyZat + packZat / 2 <= maxPayoutZat, 'The Testnet payout cap was reached. The operator needs to reconcile this receipt.');
+    mutate(s => creditVerified(s, owner, current, note));
+  }
+  function creditVerified(s, owner, invoiceId, note) {
     const bounty = packZat / 10 * 5, seed = packZat / 10 * 3, operator = packZat / 10 * 2;
-    mutate(s => {
-      const p = s.players[owner];
-      s.notes = { ...s.notes, [note]: current };
-      s.invoices[current].status = 'confirmed';
-      s.invoices[current].noteId = note;
-      p.questionsLeft += 5;
-      p.guessesLeft += 1;
-      s.vault.bountyZat += bounty;
-      s.vault.seedZat += seed;
-      s.total.receivedZat += packZat;
-      s.total.bountyZat += bounty;
-      s.total.seedZat += seed;
-      s.total.operatorZat += operator;
+    const p = s.players[owner];
+    s.notes = { ...s.notes, [note]: invoiceId };
+    s.invoices[invoiceId].status = 'confirmed';
+    s.invoices[invoiceId].noteId = note;
+    p.questionsLeft += 5;
+    p.guessesLeft += 1;
+    s.vault.bountyZat += bounty;
+    s.vault.seedZat += seed;
+    s.total.receivedZat += packZat;
+    s.total.bountyZat += bounty;
+    s.total.seedZat += seed;
+    s.total.operatorZat += operator;
+  }
+  // Invoked by the offline operator only; never registered as an HTTP action.
+  function prepareCarryover({ invoiceId, txid, expectedAnchorTxid }) {
+    return enqueue(async () => {
+      const v = state.vault;
+      const i = state.invoices[invoiceId];
+      const p = i && state.players[i.owner];
+      expect(wallet && v?.status === 'recovery_required' && v.anchor?.status === 'confirmed' &&
+        v.anchor.txid === expectedAnchorTxid && /^[a-f0-9]{64}$/.test(expectedAnchorTxid) &&
+        !v.payout && !state.carryover && !state.lastReveal && state.total.receivedZat === 0 &&
+        Object.keys(state.invoices).length === 1 && Object.keys(state.notes).length === 0 &&
+        i?.id === invoiceId && i.vaultId === v.id && i.amountZat === packZat && i.status === 'waiting' &&
+        p?.invoiceId === invoiceId && p.questionsLeft === 0 && p.guessesLeft === 0 && p.clues.length === 0 &&
+        /^[a-f0-9]{64}$/.test(txid) && initialBountyZat + packZat / 2 <= maxPayoutZat,
+        'Carryover requires one uncredited invoice and an explicitly identified abandoned vault.');
+      const verified = await wallet.verifyPayment({ invoice:i, txid });
+      expect(verified.state === 'confirmed' && verified.txid === txid && verified.amountZat === packZat &&
+        Number.isSafeInteger(verified.confirmations) && verified.confirmations >= 2 &&
+        /^[A-Za-z0-9_:-]{1,140}$/.test(verified.noteId ?? ''), 'Cannot carry over an unverified payment.');
+      mutate(s => {
+        s.retiredVault = { ...structuredClone(v), status:'abandoned', reason:'unrevealed_process_ended' };
+        s.carryover = { invoiceId, txid, noteId:verified.noteId, sourceVaultId:v.id,
+          targetVaultId:s.nextId, status:'pending' };
+        s.vault.status = 'replacement_authorized';
+      });
+      return { sourceVaultId:v.id,targetVaultId:state.carryover.targetVaultId };
     });
   }
   async function ask(sid, input) {
@@ -365,5 +417,5 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
       return snapshot(sid);
     });
   }
-  return { session, snapshot, action, tick, bill, close() { liveSecrets.clear(); db.close(); } };
+  return { session, snapshot, action, tick, bill, prepareCarryover, close() { liveSecrets.clear(); db.close(); } };
 }

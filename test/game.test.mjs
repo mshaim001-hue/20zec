@@ -20,8 +20,8 @@ function harness(t, overrides={}) {
     judgeGuess:async ({requestId,guess})=>({correct:guess==='compass',receipt:receipt(requestId)}),
   };
   const wallet={
-    startAnchor:async ()=>{ anchorCalls++; if (lostAnchorReply) throw Error('lost anchor ack'); return {opid:'test-anchor'}; },
-    anchorStatus:async ()=>anchorConfirmed?{state:'confirmed',txid:'a'.repeat(64),confirmations:2,walletVerified:true}:{state:'broadcast',txid:'a'.repeat(64),confirmations:0},
+    startAnchor:async ({vaultId},beforeDispatch)=>{ assert.match(vaultId,/^\d+$/); await beforeDispatch(); anchorCalls++; if (lostAnchorReply) throw Error('lost anchor ack'); return {opid:'test-anchor'}; },
+    anchorStatus:async ({vaultId})=>{ assert.match(vaultId,/^\d+$/); return anchorConfirmed?{state:'confirmed',txid:'a'.repeat(64),confirmations:2,walletVerified:true}:{state:'broadcast',txid:'a'.repeat(64),confirmations:0}; },
     issueInvoice:async input=>({...joiner,amountZat:input.amountZat}),
     verifyPayment:async ({invoice})=>visible?{state:'confirmed',noteId:note,amountZat:invoice.amountZat}:{state:'pending'},
     validateAddress:async address=>address==='utest1fixture',
@@ -216,4 +216,44 @@ test('a lost anchor acknowledgment is reconciled without a second send',async t=
   await g.tick();
   assert.equal(h.anchorCalls(),1);
   assert.equal(g.snapshot(sid).vault.status,'open');
+});
+
+test('operator carries one confirmed receipt to one newly anchored vault and only the old owner',async t=>{
+  const h=harness(t);
+  const txid='c'.repeat(64);
+  const core=h.opts.wallet.verifyPayment;
+  h.opts.wallet.verifyPayment=async(input)=>({...await core(input),txid:input.txid,confirmations:2});
+  const old=createGame(h.opts), sid=old.session(), stranger=old.session();
+  await old.tick();
+  const invoiceId=(await old.action(sid,'invoice')).invoice.id;
+  const oldAnchor=old.snapshot(sid).vault.anchorTxid;
+  old.close();
+  const g=createGame(h.opts);t.after(()=>g.close());
+  h.hidden();
+  await assert.rejects(g.prepareCarryover({invoiceId,txid,expectedAnchorTxid:oldAnchor}),/unverified/);
+  h.shown();
+  await assert.rejects(g.prepareCarryover({invoiceId,txid,expectedAnchorTxid:'d'.repeat(64)}),/identified/);
+  assert.deepEqual(await g.prepareCarryover({invoiceId,txid,expectedAnchorTxid:oldAnchor}),{sourceVaultId:1,targetVaultId:2});
+  await assert.rejects(g.prepareCarryover({invoiceId,txid,expectedAnchorTxid:oldAnchor}),/uncredited/);
+  h.anchorPending();
+  await g.tick();
+  assert.equal(g.snapshot(sid).vault.status,'anchoring');
+  assert.equal(g.snapshot(sid).ledger.receivedZat,0);
+  h.confirmAnchor();
+  await g.tick();
+  await g.tick();
+  const s=g.snapshot(sid);
+  assert.equal(s.vault.id,2);
+  assert.equal(s.vault.status,'open');
+  assert.equal(s.player.questionsLeft,5);
+  assert.equal(s.player.guessesLeft,1);
+  assert.equal(s.invoice.id,invoiceId);
+  assert.equal(s.invoice.status,'confirmed');
+  assert.equal(s.vault.bountyZat,25_000);
+  assert.equal(s.vault.seedZat,3_000);
+  assert.equal(s.ledger.operatorZat,2_000);
+  assert.equal(s.ledger.receivedZat,10_000);
+  assert.equal(g.snapshot(stranger).player.questionsLeft,0);
+  assert.equal(g.snapshot(stranger).invoice,null);
+  assert.equal((await g.action(sid,'check',{txid})).ledger.receivedZat,10_000);
 });

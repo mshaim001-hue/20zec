@@ -101,3 +101,48 @@ test('rejects unexpected answer taxonomy without exposing model text', async () 
   await assert.rejects(client.answerQuestion({requestId:'question-old',secret:'Sundial',question:'What?'}),
     err=>err.code==='invalid_model_output' && !err.message.includes('NOT_APPLICABLE'));
 });
+
+test('respects tighter token limits and supports delivered JSON without a redundant error flag',async()=>{
+  const {client,calls}=api([json(ready('```json\n{"secret":"Sundial"}\n```',{error:undefined}))],{maxTokens:256});
+  assert.equal((await client.generateSecret({requestId:'vault-limit'})).secret,'Sundial');
+  assert.equal(JSON.parse(JSON.parse(calls[0].init.body).buyer_note).max_tokens,256);
+  assert.throws(()=>api([],{maxTokens:1025}),{code:'invalid_max_tokens'});
+});
+
+test('empty or explicit provider errors cannot advance the vault',async()=>{
+  for (const [description,error] of [['',undefined],['{"secret":"Sundial"}',true]]) {
+    const {client}=api([json(ready(description,{error}))]);
+    await assert.rejects(client.generateSecret({requestId:'vault-empty'}),e=>e.code==='inference_failed'&&e.receipt.billedUsdMicros===123);
+  }
+});
+
+test('uses a distinct idempotency key only after an upstream rejection confirmed fully refunded',async()=>{
+  const reject={data:{id,fulfillment_status:'rejected',refund_status:'refunded',captured_cents:0,rejection:{reason_code:'upstream_unavailable'}}};
+  const fallback={model:'meta-llama/llama-3.3-70b-instruct',maxTokens:128,promptOnly:true};
+  let h=api([json(reject),json(ready('{"secret":"Sundial"}'))],{fallbacks:[fallback]});
+  assert.equal((await h.client.generateSecret({requestId:'vault-fallback'})).secret,'Sundial');
+  assert.equal(h.calls[0].init.headers['Idempotency-Key'],'vault-fallback');
+  assert.equal(h.calls[1].init.headers['Idempotency-Key'],'vault-fallback:route-1');
+  const note=JSON.parse(JSON.parse(h.calls[1].init.body).buyer_note);
+  assert.equal(note.model,fallback.model);
+  assert.equal(note.max_tokens,128);
+  assert.equal(typeof note.prompt,'string');
+  assert.equal('messages' in note,false);
+  h=api([json({data:{...reject.data,captured_cents:1}})],{fallbacks:[fallback]});
+  await assert.rejects(h.client.generateSecret({requestId:'vault-no-duplicate'}),{code:'order_not_delivered'});
+  assert.equal(h.calls.length,1);
+});
+
+test('one-time recovery reads two known generation orders and rejects reuse of the retired secret',async()=>{
+  const one='unused-order-id', old='retired-order-id';
+  const buyer_note=JSON.stringify({messages:[
+    {role:'system',content:'Choose one concrete, fair but non-obvious real object for a game.'},
+    {role:'user',content:'{"previous":null}'},
+  ]});
+  const make=(order,name)=>json({data:{...ready(JSON.stringify({secret:name})).data,id:order,buyer_note}});
+  let h=api([make(one,'Sundial'),make(old,'Compass')]);
+  assert.equal((await h.client.recoverUnusedGeneration({unusedOrderId:one,retiredOrderId:old})).secret,'Sundial');
+  assert.deepEqual(h.calls.map(x=>x.init.method),['GET','GET']);
+  h=api([make(one,'Compass'),make(old,'Compass')]);
+  await assert.rejects(h.client.recoverUnusedGeneration({unusedOrderId:one,retiredOrderId:old}),{code:'repeated_recovery_secret'});
+});

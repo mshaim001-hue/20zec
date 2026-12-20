@@ -278,15 +278,16 @@ export function createTestnetWallet({
     return { memo, address, amountZat: anchorAmountZat };
   }
 
-  async function startAnchor(input) {
+  async function startAnchor(input, beforeDispatch = () => {}) {
     if (anchorEnabled !== true) throw new WalletError('Testnet anchoring is disabled');
     const { memo, address, amountZat } = anchorConfig(input);
     await validateAddress(address);
     const owner = await rpc('getaddressinfo', [address]);
     if (owner?.ismine !== true) throw new WalletError('Anchor recipient must belong to the Testnet wallet');
 
-    // Caller must atomically persist an intent as dispatching before entering here.
+    // Persist dispatching only after read-only preflight, immediately before the send.
     // An ambiguous response is recovered by memo in wallet history, never resent.
+    await beforeDispatch();
     let opid;
     try {
       opid = await rpc('z_sendmany', ['ANY_ORCHARD', [{

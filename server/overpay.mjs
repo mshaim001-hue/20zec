@@ -72,6 +72,8 @@ export function createOverpay({
   token = process.env.OVERPAY_TOKEN,
   model = process.env.OVERPAY_MODEL || 'openai/gpt-5-mini',
   authorizationCents = Number(process.env.OVERPAY_AUTHORIZATION_CENTS || 25),
+  maxTokens = Number(process.env.OVERPAY_MAX_TOKENS ?? 1024),
+  fallbacks = JSON.parse(process.env.OVERPAY_FALLBACKS ?? '[]'),
   timeoutMs = 40_000,
   pollMs = 650,
   fetchImpl = globalThis.fetch,
@@ -83,6 +85,10 @@ export function createOverpay({
   }
   if (!Number.isInteger(authorizationCents) || authorizationCents < 1 || authorizationCents > 25) {
     throw new OverpayError('invalid_authorization');
+  }
+
+  if (!Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 1024) {
+    throw new OverpayError('invalid_max_tokens');
   }
 
   async function request(path, init, signal, orderId) {
@@ -107,7 +113,26 @@ export function createOverpay({
     return body;
   }
 
+  if (!Array.isArray(fallbacks) || fallbacks.length > 7 || fallbacks.some(r =>
+    typeof r?.model !== 'string' || !/^[A-Za-z0-9./~_-]{1,100}$/.test(r.model) ||
+    !Number.isInteger(r.maxTokens) || r.maxTokens < 1 || r.maxTokens > 1024 ||
+    (r.promptOnly !== undefined && typeof r.promptOnly !== 'boolean'))) {
+    throw new OverpayError('invalid_fallback_config');
+  }
   async function turn(requestId, system, input, parse) {
+    if (typeof requestId !== 'string' || !/^[A-Za-z0-9:_-]{8,128}$/.test(requestId)) {
+      throw new OverpayError('missing_request_id');
+    }
+    const routes = [{model,maxTokens}, ...fallbacks];
+    for (let n = 0; n < routes.length; n++) {
+      const ref = n === 0 ? requestId : requestId + ':route-' + n;
+      try { return await turnOnce(ref, system, input, parse, routes[n]); }
+      catch (err) {
+        if (!(err instanceof OverpayError && err.code === 'upstream_refunded') || n === routes.length-1) throw err;
+      }
+    }
+  }
+  async function turnOnce(requestId, system, input, parse, route) {
     if (typeof requestId !== 'string' || !/^[A-Za-z0-9:_-]{8,128}$/.test(requestId)) {
       throw new OverpayError('missing_request_id');
     }
@@ -117,10 +142,9 @@ export function createOverpay({
       headers: {'Content-Type': 'application/json', 'Idempotency-Key': requestId},
       body: JSON.stringify({
         listing_id: OVERPAY_LISTING_ID,
-        buyer_note: JSON.stringify({model, max_tokens: 1024, messages: [
-          {role: 'system', content: system},
-          {role: 'user', content: JSON.stringify(input)},
-        ]}),
+        buyer_note: JSON.stringify({model:route.model, max_tokens:route.maxTokens, ...(route.promptOnly
+          ? {prompt:system + '\n\nInput JSON: ' + JSON.stringify(input)}
+          : {messages:[{role:'system',content:system},{role:'user',content:JSON.stringify(input)}]})}),
         authorization_cents: authorizationCents,
         pay: 'merchant_credits',
       }),
@@ -137,7 +161,10 @@ export function createOverpay({
 
     while (order.fulfillment_status !== 'delivered') {
       if (FAILED.has(order.fulfillment_status) || ['expired', 'cancelled'].includes(order.payment_status)) {
-        throw new OverpayError('order_not_delivered', {orderId});
+        const fullyRefundedUpstream = order.fulfillment_status === 'rejected' &&
+          order.rejection?.reason_code === 'upstream_unavailable' &&
+          order.refund_status === 'refunded' && micros(order.captured_cents,4) === 0;
+        throw new OverpayError(fullyRefundedUpstream ? 'upstream_refunded' : 'order_not_delivered', {orderId});
       }
       try { await sleep(pollMs, undefined, {signal}); }
       catch { throw new OverpayError('timeout', {orderId}); }
@@ -145,6 +172,10 @@ export function createOverpay({
       if (order.id !== orderId) throw new OverpayError('order_mismatch', {orderId});
     }
 
+    return decodeOrder(order, parse);
+  }
+  async function decodeOrder(order, parse) {
+    const orderId = order.id;
     if (typeof order.delivered_content !== 'string') throw new OverpayError('missing_delivery', {orderId});
     let delivery;
     try { delivery = JSON.parse(order.delivered_content); }
@@ -156,11 +187,13 @@ export function createOverpay({
     // orderId even if the model produced malformed text.
     const receipt = verifiedUsage(orderId, delivery);
     if (onReceipt) await onReceipt(receipt);
-    if (delivery.error !== false || typeof delivery.description !== 'string') {
+    if ((Object.hasOwn(delivery, 'error') && delivery.error !== false) || typeof delivery.description !== 'string' || !delivery.description.trim()) {
       throw new OverpayError('inference_failed', {orderId, receipt});
     }
     try {
-      const decoded = JSON.parse(delivery.description.trim());
+      const text = delivery.description.trim();
+      const json = /^```(?:json)?[ \t]*\r?\n([\s\S]+?)\r?\n```$/i.exec(text)?.[1] ?? text;
+      const decoded = JSON.parse(json);
       if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded) || Object.keys(decoded).length !== 1) {
         throw new Error('shape');
       }
@@ -170,7 +203,36 @@ export function createOverpay({
     }
   }
 
+  function parseSecret(parsed, previous = null) {
+    const secret = normalizeSecret(parsed.secret);
+    if (secret.toLowerCase() === previous?.toLowerCase()) throw new Error('secret');
+    return {secret};
+  }
+  async function readGenerationOrder(orderId) {
+    if (typeof orderId !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(orderId)) {
+      throw new OverpayError('invalid_recovery_order');
+    }
+    const signal = AbortSignal.timeout(timeoutMs);
+    const order=(await request('/orders/'+encodeURIComponent(orderId),{method:'GET'},signal,orderId)).data;
+    let note;
+    try { note = JSON.parse(order.buyer_note); } catch {}
+    if (order.id !== orderId || order.fulfillment_status !== 'delivered' ||
+        !Array.isArray(note?.messages) || note.messages.length !== 2 ||
+        note.messages[0].role !== 'system' || typeof note.messages[0].content !== 'string' || !note.messages[0].content.startsWith('Choose one concrete, fair but non-obvious real object') ||
+        note.messages[1].role !== 'user' || note.messages[1].content !== '{"previous":null}') {
+      throw new OverpayError('invalid_recovery_order');
+    }
+    return decodeOrder(order, parseSecret);
+  }
+
   return {
+    async recoverUnusedGeneration({unusedOrderId, retiredOrderId}) {
+      if (unusedOrderId === retiredOrderId) throw new OverpayError('same_recovery_order');
+      const unused = await readGenerationOrder(unusedOrderId);
+      const retired = await readGenerationOrder(retiredOrderId);
+      if (unused.secret.toLowerCase() === retired.secret.toLowerCase()) throw new OverpayError('repeated_recovery_secret');
+      return unused;
+    },
     generateSecret({requestId, previousSecret} = {}) {
       const previous = previousSecret === undefined ? null : normalizeSecret(previousSecret);
       const prompt = [
@@ -178,11 +240,7 @@ export function createOverpay({
         'Use one short English name of at most 20 characters, including spaces and hyphens. Use only ASCII letters, digits, spaces, and hyphens. It must support factual yes/no questions.',
         'Do not choose the prior name if supplied. Return only a JSON object with one string key named secret.',
       ].join('\n');
-      return turn(requestId, prompt, {previous}, parsed => {
-        const secret = normalizeSecret(parsed.secret);
-        if (secret.toLowerCase() === previous?.toLowerCase()) throw new Error('secret');
-        return {secret};
-      });
+      return turn(requestId, prompt, {previous}, parsed => parseSecret(parsed, previous));
     },
 
     answerQuestion({requestId, secret, question} = {}) {
