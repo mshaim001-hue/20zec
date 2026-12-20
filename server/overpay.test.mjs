@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {createOverpay, OVERPAY_LISTING_ID} from './overpay.mjs';
+import {createOverpay, normalizeSecret, OVERPAY_LISTING_ID} from './overpay.mjs';
 
 const json = (body, status=200) => new Response(JSON.stringify(body), {status});
 const id = '82b6f326-5795-483a-9841-35af14582de5';
@@ -46,8 +46,8 @@ test('places one capped idempotent order and polls until delivery', async () => 
 });
 
 test('returns a categorical answer and a separate semantic verdict', async () => {
-  const {client} = api([json(ready('{"answer":"NOT_APPLICABLE"}')),json(ready('{"correct":true}'))]);
-  assert.equal((await client.answerQuestion({requestId:'question-0001',secret:'Sundial',question:'What is the name?'})).answer,'NOT_APPLICABLE');
+  const {client} = api([json(ready('{"answer":"INVALID"}')),json(ready('{"correct":true}'))]);
+  assert.equal((await client.answerQuestion({requestId:'question-0001',secret:'Sundial',question:'What is the name?'})).answer,'INVALID');
   assert.equal((await client.judgeGuess({requestId:'verdict-0001',secret:'Sundial',guess:'solar clock'})).correct,true);
 });
 
@@ -80,4 +80,24 @@ test('refuses unknown credentials and missing operation identifier before HTTP',
   const {client,calls} = api([]);
   await assert.rejects(client.generateSecret({}),{code:'missing_request_id'});
   assert.equal(calls.length,0);
+});
+
+
+test('normalizes a short ASCII secret and rejects unsafe or overlong names', () => {
+  assert.equal(normalizeSecret('  Solar  clock '), 'Solar clock');
+  assert.equal(normalizeSecret('B-52'), 'B-52');
+  assert.equal(normalizeSecret('A'.repeat(20)), 'A'.repeat(20));
+  for (const value of ['A'.repeat(21), '123', 'solar\nclock', 'éclair', 'a / b', '- clock', 'a--b']) {
+    assert.throws(() => normalizeSecret(value), {code:'invalid_secret'});
+  }
+});
+test('invalid generated names never leave the adapter, but the settled cost is recorded', async () => {
+  const {client} = api([json(ready(JSON.stringify({secret:'A'.repeat(21)})))]);
+  await assert.rejects(client.generateSecret({requestId:'vault-long'}),
+    err=>err.code==='invalid_model_output' && err.receipt.billedUsdMicros===123);
+});
+test('rejects unexpected answer taxonomy without exposing model text', async () => {
+  const {client} = api([json(ready('{"answer":"NOT_APPLICABLE"}'))]);
+  await assert.rejects(client.answerQuestion({requestId:'question-old',secret:'Sundial',question:'What?'}),
+    err=>err.code==='invalid_model_output' && !err.message.includes('NOT_APPLICABLE'));
 });

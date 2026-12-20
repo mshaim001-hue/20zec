@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { normalizeSecret } from './overpay.mjs';
 
 const digest = (input) => createHash('sha256').update(input, 'utf8').digest('hex');
 export const commitmentFor = (secret, salt) => digest(secret + salt);
@@ -18,7 +19,7 @@ const text = (value, bytes, label) => {
 const emptyPlayer = () => ({ questionsLeft: 0, guessesLeft: 0, clues: [] });
 const ttl = 24 * 60 * 60 * 1000;
 
-export function createGame({ dbPath, overpay = null, wallet = null, payoutEnabled = false,
+export function createGame({ dbPath, overpay = null, wallet = null, payoutEnabled = false, anchorEnabled = false,
   packZat = 1_000_000, initialBountyZat = 5_000_000, maxPayoutZat = 50_000_000, nominalPackUsdMicros = 2_000_000, qrFor = async () => null, now = Date.now }) {
   expect(isZat(packZat) && packZat >= 10 && packZat % 10 === 0 &&
     packZat <= 100_000_000 && isZat(nominalPackUsdMicros) && nominalPackUsdMicros % 5 === 0 && isZat(initialBountyZat) && isZat(maxPayoutZat) && initialBountyZat > 0 && initialBountyZat < maxPayoutZat && maxPayoutZat <= 100_000_000,
@@ -28,12 +29,23 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
   const read = db.prepare('SELECT json FROM state WHERE id = 1');
   const init = db.prepare('INSERT OR IGNORE INTO state VALUES (1, ?)');
   const save = db.prepare('UPDATE state SET json = ? WHERE id = 1 AND json = ?');
-  const initial = { version: 1, nextId: 1, vault: null, lastReveal: null, players: {}, invoices: {},
+  const initial = { version: 2, nextId: 1, vault: null, lastReveal: null, players: {}, invoices: {},
     notes: {}, receipts: {}, total: { receivedZat: 0, bountyZat: 0, seedZat: 0, operatorZat: 0,
       billedUsdMicros: 0, totalTokens: 0 }, opening: null };
   init.run(JSON.stringify(initial));
   let serialized = read.get().json;
   let state = JSON.parse(serialized);
+  // Close over unrevealed secrets only. The DB receives the commitment, never its preimage.
+  const liveSecrets = new Map();
+  if (state.version === 1) {
+    expect(!state.vault && Object.keys(state.invoices).length === 0 && state.total.receivedZat === 0,
+      'Legacy database has live vault data. Archive and reconcile it privately before starting this version.', 503);
+    mutate(s => { s.version = 2; s.opening = null; });
+  }
+  expect(state.version === 2, 'Unsupported vault database version.', 503);
+  if (['anchoring','open'].includes(state.vault?.status)) {
+    mutate(s => { s.vault.status = 'recovery_required'; });
+  }
   let queued = 0;
   let tail = Promise.resolve();
 
@@ -65,14 +77,14 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
     const invoice = p?.invoiceId ? state.invoices[p.invoiceId] : null;
     return {
       vault: v ? { id:v.id, commitment:v.commitment, bountyZat:v.bountyZat, seedZat:v.seedZat,
-        status:v.status } : null,
+        status:v.status, anchorStatus:v.anchor?.status ?? null, anchorTxid:v.anchor?.txid ?? null } : null,
       player: p ? { questionsLeft:p.questionsLeft, guessesLeft:p.guessesLeft, clues:p.clues, lastGuessCorrect:p.lastGuessCorrect ?? null } : emptyPlayer(),
       invoice: invoice ? { id:invoice.id, uri:invoice.uri, amountZat:invoice.amountZat,
         qr:invoice.qr, status:invoice.status, expiresAt:invoice.expiresAt } : null,
       lastReveal: state.lastReveal,
       ledger: { ...state.total, nominalPackUsdMicros, projectedMarginUsdMicros:
         state.total.receivedZat / packZat * (nominalPackUsdMicros / 5) - state.total.billedUsdMicros },
-      available: { inference: !!overpay, wallet: !!wallet, payout: !!wallet && payoutEnabled },
+      available: { inference: !!overpay, wallet: !!wallet, payout: !!wallet && payoutEnabled, anchor: !!wallet && anchorEnabled },
     };
   }
   function bill(receipt) {
@@ -103,30 +115,74 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
   }
   async function openVault() {
     if (state.vault && state.vault.status !== 'paid') return;
-    if (!overpay) return;
+    if (!overpay || !wallet || !anchorEnabled || !payoutEnabled) return;
     const previous = state.vault;
+    const previousSecret = state.lastReveal?.secret;
     if (!state.opening) mutate(s => { s.opening = { id: randomUUID(), start: now() }; });
     const { id, start } = state.opening;
-    // A generation retry uses the same order key; never safely assume expiry means it wasn't billed.
     if (now() - start > ttl) throw new GameError('Vault setup requires operator reconciliation.', 503);
-    const { secret } = await inference('generateSecret', { requestId: id, previousSecret: previous?.secret });
-    const validSecret = text(secret, 256, 'secret');
-    if (previous && previous.secret.toLowerCase() === validSecret.toLowerCase()) {
-      mutate(s => { s.opening = null; });
-      throw new GameError('Overpay returned a repeated vault secret. The server will try again.', 502);
-    }
+    const { secret } = await inference('generateSecret', { requestId: id, previousSecret });
+    let validSecret;
+    try { validSecret = normalizeSecret(secret); }
+    catch { throw new GameError('The guardian did not produce a valid secret.', 502); }
+    expect(!previousSecret || previousSecret.toLowerCase() !== validSecret.toLowerCase(),
+      'The guardian repeated the last vault secret. Operator review required.', 502);
     const salt = randomBytes(32).toString('hex');
+    const vaultId = state.nextId;
     mutate(s => {
-      s.vault = { id:s.nextId++, secret:validSecret, salt, commitment:commitmentFor(validSecret, salt),
-        status:'open', bountyZat:previous?.seedZat ?? initialBountyZat, seedZat:0, payout:null };
+      s.vault = { id:s.nextId++, commitment:commitmentFor(validSecret, salt),
+        status:'anchoring', bountyZat:previous?.seedZat ?? initialBountyZat, seedZat:0,
+        anchor:{ id:randomUUID(), status:'pending', dispatch:'ready', txid:null }, payout:null };
       s.opening = null;
-      // Keep invoices across vault rollover to avoid reusing a paid note.
       s.players = {};
     });
+    liveSecrets.set(vaultId, { secret:validSecret, salt });
+  }
+  async function progressAnchor() {
+    const v = state.vault;
+    if (!wallet || !anchorEnabled || v?.status !== 'anchoring' || !liveSecrets.has(v.id)) return;
+    if (v.anchor.dispatch === 'ready') {
+      mutate(s => { s.vault.anchor.dispatch = 'dispatching'; });
+      try {
+        const dispatched = await wallet.startAnchor({ vaultId:v.id, commitment:v.commitment, anchorId:v.anchor.id });
+        if (dispatched.state === 'failed') {
+          mutate(s => { s.vault.anchor.status = 'reconcile'; s.vault.status = 'recovery_required'; });
+          liveSecrets.delete(v.id);
+          return;
+        }
+        const { opid } = dispatched;
+        expect(typeof opid === 'string' && opid, 'Missing anchor operation ID.', 502);
+        mutate(s => { Object.assign(s.vault.anchor, { opid, status:'confirming', dispatch:'submitted' }); });
+      } catch {
+        // Submission may have happened. Recover by memo, never send it twice.
+        return;
+      }
+    }
+    const active = state.vault.anchor;
+    const result = await wallet.anchorStatus({ opid:active.opid, vaultId:v.id, commitment:v.commitment,
+      anchorId:active.id, txid:active.txid });
+    const verifiedTxid = typeof result.txid === 'string' && /^[0-9a-f]{64}$/i.test(result.txid) ? result.txid : '';
+    if (verifiedTxid && verifiedTxid !== active.txid) mutate(s => { s.vault.anchor.txid = verifiedTxid; });
+    if (result.state === 'confirmed' && verifiedTxid && result.walletVerified === true) {
+      mutate(s => { s.vault.anchor.status = 'confirmed'; s.vault.status = 'open'; });
+    } else if (result.state === 'failed') {
+      mutate(s => { s.vault.anchor.status = 'reconcile'; s.vault.status = 'recovery_required'; });
+      liveSecrets.delete(v.id);
+    } else if (result.state === 'broadcast' && active.status !== 'confirming') {
+      mutate(s => { s.vault.anchor.status = 'confirming'; });
+    }
   }
   function requireOpen() {
-    expect(state.vault?.status === 'open', 'The vault is not accepting actions right now.');
-    return state.vault;
+    const v = state.vault;
+    expect(v?.status === 'open' && v.anchor?.status === 'confirmed' && liveSecrets.has(v.id),
+      'The vault is not accepting actions right now.');
+    return v;
+  }
+  function secretFor(v) {
+    const parts = liveSecrets.get(v.id);
+    expect(parts && commitmentFor(parts.secret, parts.salt) === v.commitment,
+      'Vault secret unavailable. Operator reconciliation required.', 503);
+    return parts;
   }
   async function issue(sid) {
     const v = requireOpen();
@@ -208,8 +264,8 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
     expect(now() - operation.start <= ttl, 'The inference order needs operator reconciliation.');
     let answer;
     try {
-      ({ answer } = await inference('answerQuestion', { requestId:operation.id, secret:v.secret, question:q }));
-      expect(['YES','NO','NOT_APPLICABLE'].includes(answer), 'The guardian did not give a yes/no answer.', 502);
+      ({ answer } = await inference('answerQuestion', { requestId:operation.id, secret:secretFor(v).secret, question:q }));
+      expect(['YES','NO','INVALID'].includes(answer), 'The guardian did not give a yes/no answer.', 502);
     } catch (e) {
       // A documented delivered-invalid response is terminal; do not debit the pack.
       if (e.cause?.receipt) mutate(s => { delete s.players[owner].pendingQuestion; });
@@ -226,6 +282,8 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
     const v = requireOpen();
     const owner = playerKey(sid);
     const value = text(input.guess, 180, 'final answer');
+    expect([...new Intl.Segmenter('en', { granularity:'grapheme' }).segment(value)].length <= 20,
+      'The answer must fit in 20 cells.', 400);
     const address = text(input.address, 600, 'shielded Testnet address');
     const p = state.players[owner];
     expect(p && p.guessesLeft > 0, 'No final attempt is available.');
@@ -241,9 +299,10 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
     if (!pending) mutate(s => { s.players[owner].pendingGuess = { guess:value, address, id:randomUUID(), start:now() }; });
     const op = state.players[owner].pendingGuess;
     expect(now() - op.start <= ttl, 'The inference order needs operator reconciliation.');
+    const parts = secretFor(v);
     let correct;
     try {
-      ({ correct } = await inference('judgeGuess', { requestId:op.id, secret:v.secret, guess:value }));
+      ({ correct } = await inference('judgeGuess', { requestId:op.id, secret:parts.secret, guess:value }));
     } catch (error) {
       if (error.cause?.receipt) mutate(s => { delete s.players[owner].pendingGuess; });
       throw error;
@@ -257,10 +316,11 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
       if (correct) {
         s.vault.status = 'payout_pending';
         s.vault.payout = { id:randomUUID(), owner, address, amountZat:v.bountyZat, status:'ready' };
-        s.lastReveal = { vaultId:v.id, secret:v.secret, salt:v.salt, commitment:v.commitment,
-          payoutStatus:'pending', payoutTxid:null };
+        s.lastReveal = { vaultId:v.id, secret:parts.secret, salt:parts.salt, commitment:v.commitment,
+          anchorStatus:v.anchor.status, anchorTxid:v.anchor.txid, payoutStatus:'pending', payoutTxid:null };
       }
     });
+    if (correct) liveSecrets.delete(v.id);
   }
   async function progressPayout() {
     const p = state.vault?.payout;
@@ -294,6 +354,7 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
     return enqueue(async () => {
       await progressPayout();
       await openVault();
+      await progressAnchor();
     }, { idleOnly:true });
   }
   async function action(sid, name, body = {}) {
@@ -304,5 +365,5 @@ export function createGame({ dbPath, overpay = null, wallet = null, payoutEnable
       return snapshot(sid);
     });
   }
-  return { session, snapshot, action, tick, bill, close() { db.close(); } };
+  return { session, snapshot, action, tick, bill, close() { liveSecrets.clear(); db.close(); } };
 }

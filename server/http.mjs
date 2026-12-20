@@ -123,12 +123,15 @@ async function main() {
   const walletURL=process.env.ZECD_RPC_URL;
   const payoutEnabled=process.env.ZECD_PAYOUT_ENABLED==='1';
   const maxPayoutZat=integer('ZECD_MAX_PAYOUT_ZAT',50_000_000);
-  if(payoutEnabled && !walletURL) throw Error('Payout cannot be enabled without Testnet RPC.');
+  const anchorEnabled=process.env.ZECD_ANCHOR_ENABLED==='1';
+  if((payoutEnabled || anchorEnabled) && !walletURL) throw Error('Testnet RPC is required for anchor or payout.');
+  if(anchorEnabled && !process.env.ZECD_ANCHOR_ADDRESS) throw Error('Configure a wallet-owned shielded Testnet anchor address.');
   const overpay=overpayToken ? createOverpay({token:overpayToken}) : null;
   const wallet=walletURL ? createTestnetWallet({url:walletURL,username:await secret('ZECD_RPC_USERNAME'),
     password:await secret('ZECD_RPC_PASSWORD'),minConfirmations:integer('ZECD_MIN_CONFIRMATIONS',2),
-    payoutEnabled,maxPayoutZat}) : null;
-  const game=createGame({dbPath,overpay,wallet,payoutEnabled,maxPayoutZat,
+    payoutEnabled,maxPayoutZat,anchorEnabled,anchorAddress:process.env.ZECD_ANCHOR_ADDRESS,
+    anchorAmountZat:integer('ZECD_ANCHOR_AMOUNT_ZAT',1000),maxAnchorZat:integer('ZECD_MAX_ANCHOR_ZAT',1000)}) : null;
+  const game=createGame({dbPath,overpay,wallet,payoutEnabled,anchorEnabled,maxPayoutZat,
     packZat:integer('QUESTION_PACK_ZAT',1_000_000),initialBountyZat:integer('INITIAL_BOUNTY_ZAT',5_000_000),
     nominalPackUsdMicros:integer('NOMINAL_PACK_USD_MICROS',2_000_000),
     qrFor:async (uri)=>(await import('qrcode')).default.toDataURL(uri,{errorCorrectionLevel:'M',margin:4,width:300})});

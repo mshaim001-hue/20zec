@@ -1,6 +1,6 @@
 # 20ZEC
 
-A logic game for Zcash Build Weekend Kazakhstan. Use five private yes/no clues and a final attempt to solve an AI vault. All payments and payouts are **public Zcash Testnet TAZ**: no real ZEC, currency conversion, or real-money balance.
+A logic game for Zcash Build Weekend Kazakhstan. Use five private yes/no clues and a final attempt in an always-20-cell answer board to solve an AI vault. All payments and payouts are **public Zcash Testnet TAZ**: no real ZEC, currency conversion, or real-money balance.
 
 ## Run the isolated build
 
@@ -16,10 +16,18 @@ The app binds to 127.0.0.1:3000 by default. Without real integration settings it
 ### Acceptance checklist
 
 1. Create and fund **separate disposable** payer and recipient/payout wallet roles, Testnet only. Keep the receiving wallet private. The first Vault Bounty must be backed by the recipient/payout wallet, with additional spendable funds for fees and a confirming chain. Test the selected wallet and network before enabling payouts.
-2. Use an expiring and spend-capped Overpay developer key funded by sponsor credits. Inference uses the official listing and merchant credits. Verify an actual delivered order and billed costs.
-3. Open the app and record the initial commitment. Generate a ZIP-321 QR invoice for a Question Pack. Pay from the disposable payer, wait for confirmations, and verify it with the **receiving wallet** by address, amount and memo. A visible txid alone does not unlock a pack. The confirmed receipt may be consumed only once. Invoices target the current vault; do not pay a stale invoice after its vault closes. Late receipts require operator reconciliation.
-4. Ask private questions, then solve the vault. Check the disclosed SHA-256 commitment of the exact UTF-8 string secret followed by a fixed 64-character lowercase hexadecimal salt, without whitespace or a separator. The commitment binds the selected secret; it is not a proof the AI judged every question fairly.
+2. Configure a same-wallet Orchard-only Testnet receiver for the vault-open memo. Enable anchor and payout explicitly only after verifying the same-pool balance covers the seed, reward and ZIP-317 fees. Use an expiring, spend-capped Overpay developer key funded by sponsor credits. Inference uses the official listing and merchant credits. Verify an actual delivered order and billed costs.
+3. Open the app and record the initial commitment and anchor transaction ID. The app does not open purchases until its recipient wallet verifies the exact anchor memo and required confirmations. Generate a ZIP-321 QR invoice for a Question Pack. Pay from the disposable payer, wait for confirmations, and verify it with the **receiving wallet** by address, amount and memo. A visible txid alone does not unlock a pack. The confirmed receipt may be consumed only once. Invoices target the current vault; do not pay a stale invoice after its vault closes. Late receipts require operator reconciliation.
+4. Ask private questions; only YES, NO or INVALID can reach the browser. Then solve the vault. Check the disclosed SHA-256 commitment of the exact UTF-8 string secret followed by a fixed 64-character lowercase hexadecimal salt, without whitespace or a separator. The commitment binds the selected secret; it is not a proof the AI judged every question fairly.
 5. Confirm the shielded Testnet payout separately (broadcast is not confirmation), then the next vault opens using the 30% seed. A lost payout acknowledgment is recovered from the wallet note, not by sending twice. Operator reconciliation is required if the wallet cannot establish the outcome.
+
+## Threat model and verification
+
+- Before a vault opens, a shielded self-transaction on **Zcash Testnet** carries the versioned vault ID and its SHA-256 commitment in a memo. The app checks a wallet-owned receiving output and the matching sent output, exact memo, transaction block and confirmation threshold. It never puts the secret or salt on-chain before reveal.
+- An explorer can independently show that the transaction ID was mined. A public viewer can verify the revealed secret and salt against the commitment the app showed. The transaction ID alone cannot independently prove what the encrypted memo contains: the app's binding of memo to transaction is wallet-verified. This is not a publicly readable on-chain memo, a proof about the AI's inference, or trustless evidence against the server operator.
+- The unrevealed secret and salt are held only in application process memory, not logged, persisted in application SQLite, returned by APIs, or exposed through an admin view. Overpay receives the secret as needed to answer, and a privileged host operator may still inspect processes. Do not enable sensitive request logging, profiler dumps, or swap in a hardened deployment. Public reveal is stored only once the correct guess is accepted.
+- A process restart with an unrevealed vault changes it to **Recovery required** and blocks purchases and play. It retains payment and anchor records and does not silently create a replacement or resubmit an uncertain payment. Reconcile those test funds separately. The first implementation intentionally has no automatic recovery of the secret.
+- A remotely attested environment (such as Intel TDX or AWS Nitro Enclaves) is a future engineering option for reducing trust in host operators. No enclave, attestation, or mainnet support is implemented here.
 
 ## Accounting
 

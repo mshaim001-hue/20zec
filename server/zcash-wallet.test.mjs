@@ -91,3 +91,77 @@ test('payout op success is not confirmation; missing transient op creates unknow
   assert.deepEqual(await harness({z_getoperationstatus:[op],gettransaction:mined([out],{confirmations:0})}).client.payoutStatus(payout),{state:'broadcast',txid,confirmations:0});
   assert.deepEqual(await harness({z_getoperationstatus:[op],gettransaction:mined([out])}).client.payoutStatus(payout),{state:'confirmed',txid,confirmations:2});
 });
+
+
+const vaultAnchor = { vaultId:'1', commitment:'a'.repeat(64), anchorId:'vault-anchor-fixture-1' };
+const anchorOpts = { anchorEnabled:true, anchorAddress:address, anchorAmountZat:0, maxAnchorZat:0 };
+const anchorMemo = Buffer.from(['20zec','anchor','v1',vaultAnchor.vaultId,vaultAnchor.commitment,vaultAnchor.anchorId].join(':')).toString('hex');
+const anchorOut = { address,memo:anchorMemo,pool:'ironwood',amount:0,amountZat:0,vout:2,outindex:2 };
+const anchorSent = { ...anchorOut,category:'send',txid,status:'mined' };
+const anchorReceived = { ...anchorOut,category:'receive',txid,status:'mined' };
+const anchorOp = { id:opid,status:'success',result:{txid} };
+const anchorRPC = { getaddressinfo:{ismine:true}, z_sendmany:opid, z_getoperationstatus:[anchorOp] };
+
+test('anchor has independent explicit Testnet flag, cap and recipient ownership', async () => {
+  await assert.rejects(harness({}, {payoutEnabled:true,maxPayoutZat:600000}).client.startAnchor(vaultAnchor),/disabled/);
+  assert.throws(()=>harness({}, {...anchorOpts,anchorAmountZat:1}),/cap/);
+  assert.throws(()=>harness({}, {...anchorOpts,maxAnchorZat:undefined}),/cap/);
+  const { client,transcript }=harness({getaddressinfo:{ismine:false}}, anchorOpts);
+  await assert.rejects(client.startAnchor(vaultAnchor),/must belong/);
+  assert.equal(transcript.some(([method])=>method==='z_sendmany'),false);
+  const { client:main,transcript:mainCalls }=harness({getblockchaininfo:{chain:'main'}}, anchorOpts);
+  await assert.rejects(main.startAnchor(vaultAnchor),/non-Testnet/);
+  assert.deepEqual(mainCalls,[['getblockchaininfo',[]]]);
+});
+
+test('start anchor sends exactly one FullPrivacy self memo and no secret or salt', async () => {
+  const {client,transcript}=harness(anchorRPC,anchorOpts);
+  const res=await client.startAnchor({...vaultAnchor,secret:'not in memo',salt:'not in memo'});
+  assert.deepEqual(res,{state:'pending',reason:'wallet_queued',opid,address,amountZat:0});
+  assert.deepEqual(transcript.at(-1),['z_sendmany',['ANY_ORCHARD',[{address,amount:0,memo:anchorMemo}],2,null,'FullPrivacy']]);
+});
+
+test('ambiguous dispatch returns unknown once; validation reject returns failure',async () => {
+  const tentative=harness({...anchorRPC,z_sendmany:{error:{code:-4}}},anchorOpts);
+  assert.deepEqual(await tentative.client.startAnchor(vaultAnchor),{state:'unknown',reason:'dispatch_outcome_unknown'});
+  assert.equal(tentative.transcript.filter(([method])=>method==='z_sendmany').length,1);
+  const rejected=harness({...anchorRPC,z_sendmany:{error:{code:-8}}},anchorOpts);
+  assert.deepEqual(await rejected.client.startAnchor(vaultAnchor),{state:'failed',reason:'rpc_rejected',code:-8});
+});
+
+test('anchor stays unconfirmed until exact send/receive memo pair reaches threshold',async () => {
+  const walletTx=mined([anchorSent,anchorReceived]);
+  const anchored=harness({...anchorRPC,gettransaction:walletTx},anchorOpts);
+  const confirmed=await anchored.client.anchorStatus({...vaultAnchor,opid});
+  assert.deepEqual(confirmed,{state:'confirmed',reason:'wallet_verified_shielded_memo',txid,confirmations:2,blockHeight:81,blockHash:blockhash,pool:'ironwood',vout:2,walletVerified:true,publicMemoProof:false});
+  const lower=harness({...anchorRPC,gettransaction:{...walletTx,confirmations:1}},anchorOpts);
+  assert.deepEqual(await lower.client.anchorStatus({...vaultAnchor,opid}),{state:'broadcast',reason:'awaiting_confirmations',txid,confirmations:1});
+  assert.equal(anchored.transcript.some(([method])=>method==='z_sendmany'),false);
+});
+
+test('anchor recovery works with lost opid or without recorded opid; duplicates hold',async () => {
+  const fixture={z_getoperationstatus:[],z_listtransactions:[anchorSent,anchorReceived],gettransaction:mined([anchorSent,anchorReceived])};
+  for (const arg of [{...vaultAnchor,opid},vaultAnchor]) {
+    const {client,transcript}=harness(fixture,anchorOpts);
+    assert.equal((await client.anchorStatus(arg)).state,'confirmed');
+    assert.equal(transcript.some(([method])=>method==='z_sendmany'),false);
+  }
+  const dupe=harness({...fixture,z_listtransactions:[anchorSent,{...anchorSent,txid:'d'.repeat(64)}]},anchorOpts);
+  assert.deepEqual(await dupe.client.anchorStatus(vaultAnchor),{state:'unknown',reason:'multiple_matching_transactions'});
+});
+
+test('inbound-only memo, conflicting output and visible txid alone cannot prove anchor',async () => {
+  for (const details of [[anchorReceived],[anchorSent,{...anchorReceived,vout:3}],[anchorSent,{...anchorReceived,memo:'00'}]]) {
+    const {client}=harness({gettransaction:mined(details)},anchorOpts);
+    assert.deepEqual(await client.anchorStatus({...vaultAnchor,txid}),{state:'unknown',reason:'memo_or_self_payment_not_verified',txid});
+  }
+  const {client}=harness({gettransaction:{error:{code:-5}}},anchorOpts);
+  assert.deepEqual(await client.anchorStatus({...vaultAnchor,txid}),{state:'unknown',reason:'wallet_transaction_not_visible',txid});
+});
+
+test('input rejects arbitrary memo fields and a reorg does not confirm anchor',async () => {
+  const {client}=harness({gettransaction:mined([anchorSent,anchorReceived],{confirmations:-1})},anchorOpts);
+  await assert.rejects(client.anchorStatus({...vaultAnchor,vaultId:'1:arbitrary payload',txid}),/metadata/);
+  await assert.rejects(client.anchorStatus({...vaultAnchor,commitment:'not-a-hash',txid}),/metadata/);
+  assert.deepEqual(await client.anchorStatus({...vaultAnchor,txid}),{state:'unknown',reason:'expired_or_conflicted',txid});
+});

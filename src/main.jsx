@@ -13,11 +13,19 @@ const money=value=>{
 };
 const int=v=>v==null?'—':new Intl.NumberFormat('en-US').format(v);
 const usd=v=>v==null?'—':new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',minimumFractionDigits:4,maximumFractionDigits:6}).format(v/1e6);
-const labels={YES:'Yes',NO:'No',NOT_APPLICABLE:'Not applicable'};
+const labels=Object.freeze({YES:'Yes',NO:'No',NOT_APPLICABLE:'Not applicable'});
+const category=value=>typeof value==='string'&&Object.hasOwn(labels,value)?value:null;
+const count=20;
+const segmenter=new Intl.Segmenter(undefined,{granularity:'grapheme'});
+const segments=value=>Array.from(segmenter.segment(value),item=>item.segment);
+const bounded=value=>segments(value).slice(0,count).join('');
+const readyAnchor=value=>value==='confirmed';
+const isOpen=value=>value==='open';
+const hasIssue=value=>['paused','failed','unavailable','needs_review','restarting','restart_paused','restart_required','recovery_required','ambiguous','manual_review','reconcile','error'].includes(String(value).toLowerCase());
+
 const validQr=s=>typeof s==='string' && (/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=\r\n]+$/.test(s) || /^\/(?!\/)[\w/.-]+$/.test(s));
 const validUri=s=>typeof s==='string' && s.startsWith('zcash:');
 const explorer=tx=>typeof tx==='string'&&/^[a-f0-9]{64}$/i.test(tx)?'https://testnet.zcashexplorer.app/transactions/'+tx:null;
-const closed=s=>['closed','won','settled','paying','payout_pending','cracked'].includes(String(s).toLowerCase());
 const awaiting=s=>['confirmed','paid','settled','credited'].includes(String(s).toLowerCase())===false;
 const reducerMotion=()=>window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 const niceStatus=s=>String(s||'Pending').replaceAll('_',' ');
@@ -32,10 +40,44 @@ async function request(path, payload) {
   return data;
 }
 
+function AnchorCard({record,past=false}) {
+  if(!record) return null;
+  const href=explorer(record.anchorTxid);
+  const status=String(record.anchorStatus??'pending').toLowerCase();
+  const confirmed=readyAnchor(status);
+  const text=confirmed?'Confirmed by the receiving Testnet wallet':hasIssue(status)?'Anchor paused for review':'Waiting for shielded anchor confirmation';
+  return <div className={'anchorCard '+(confirmed?'anchorReady':'')} aria-label={past?'Revealed vault anchor':'Current vault anchor'}>
+    <span className="anchorLabel">On-chain commitment anchor</span>
+    <b>{text}</b>
+    {href&&<a href={href} target="_blank" rel="noopener noreferrer">Testnet txid: {record.anchorTxid.slice(0,10)}…{record.anchorTxid.slice(-8)} ↗</a>}
+    <p>The receiving wallet checks the shielded memo. The explorer transaction ID alone does not prove that the memo contains this commitment.</p>
+  </div>;
+}
+function GuessBoard({value,onChange,disabled}) {
+  const [active,setActive]=useState(false), [caret,setCaret]=useState(0);
+  const composing=useRef(false);
+  const chars=segments(value);
+  function edit(element,clamp) {
+    const next=clamp?bounded(element.value):element.value;
+    onChange(next);
+    setCaret(Math.min(count,segments(next.slice(0,element.selectionEnd??next.length)).length));
+  }
+  return <>
+    <label htmlFor="guess">Name the secret</label>
+    <div className={'guessBoard '+(disabled?'guessDisabled':'')}>
+      <div className="guessCells" aria-hidden="true">
+        {Array.from({length:count},(_,i)=><span className={'guessCell'+(active&&i===Math.min(caret,count-1)?' activeCell':'')+(chars[i]?' filledCell':'')} key={i}>{chars[i]||''}</span>)}
+      </div>
+      <input id="guess" className="guessInput" type="text" aria-describedby="guess-hint" value={value} onChange={event=>edit(event.currentTarget,!composing.current)} onCompositionStart={()=>{composing.current=true;}} onCompositionEnd={event=>{composing.current=false;edit(event.currentTarget,true);}} onSelect={event=>setCaret(Math.min(count,segments(event.currentTarget.value.slice(0,event.currentTarget.selectionEnd??0)).length))} onFocus={()=>setActive(true)} onBlur={()=>setActive(false)} autoComplete="off" autoCapitalize="off" spellCheck={false} disabled={disabled} required/>
+    </div>
+    <p className="guessHint" id="guess-hint">Up to 20 characters. Every vault uses the same board.</p>
+  </>;
+}
+
 function App(){
   const [data,setData]=useState(null), [busy,setBusy]=useState(''), [message,setMessage]=useState(''), [connection,setConnection]=useState('Connecting');
   const [question,setQuestion]=useState(''), [guess,setGuess]=useState(''), [address,setAddress]=useState(''), [txid,setTxid]=useState('');
-  const [mute,setMute]=useState(true), [art,setArt]=useState(true), [clip,setClip]=useState(null), [failedClip,setFailedClip]=useState(false);
+  const [mute,setMute]=useState(true), [art,setArt]=useState(true), [idleArt,setIdleArt]=useState(true), [clip,setClip]=useState(null), [failedClip,setFailedClip]=useState(false);
   const [proof,setProof]=useState(undefined), [shake,setShake]=useState(false), [ledgerFlash,setLedgerFlash]=useState(false);
   const operation=useRef(false), sequence=useRef(0), current=useRef(null), muteRef=useRef(true), initialized=useRef(false), clipTimer=useRef(null), pulseTimer=useRef(null), flashTimer=useRef(null);
   function receive(next){
@@ -43,6 +85,7 @@ function App(){
     const previous=current.current;
     current.current=next; setData(next); setConnection('Connected');
     if(!initialized.current){initialized.current=true;return;}
+    if(next.vault?.id!==previous?.vault?.id){setQuestion('');setGuess('');setTxid('');}
     if(next.ledger?.receivedZat!=null && previous?.ledger?.receivedZat!=null && Number(next.ledger.receivedZat)>Number(previous.ledger.receivedZat)){
       sound('credit',muteRef.current); setLedgerFlash(true); clearTimeout(flashTimer.current); flashTimer.current=setTimeout(()=>setLedgerFlash(false),700);
     }
@@ -87,7 +130,7 @@ function App(){
       receive(next);
       if(path==='question'){
         setQuestion('');
-        const answer=next.player?.clues?.at(-1)?.answer;
+        const answer=category(next.player?.clues?.at(-1)?.answer);
         if(answer) sound(answer==='YES'?'yes':'no',muteRef.current);
       }
       if(path==='guess'){
@@ -101,7 +144,7 @@ function App(){
           setMessage('Correct answer. The Testnet payout is processing.');
         }
       }
-    } catch(error){setMessage(error.message);}
+    } catch{setMessage('This action could not be completed. Check the current vault status and try again.');}
     finally{operation.current=false;setBusy('');}
   }
   async function copyInvoice(uri){
@@ -109,11 +152,14 @@ function App(){
     catch {setMessage('Copy the full payment request shown below.');}
   }
   const vault=data?.vault, player=data?.player, invoice=data?.invoice, ledger=data?.ledger, available=data?.available||{};
-  const canAsk=!!vault&&!closed(vault.status)&&available.inference&&Number(player?.questionsLeft)>0;
-  const canGuess=!!vault&&!closed(vault.status)&&available.inference&&available.payout&&Number(player?.guessesLeft)>0;
-  const canCreate=!!vault&&!closed(vault.status)&&available.wallet&&available.payout;
+  const anchorReady=readyAnchor(vault?.anchorStatus);
+  const restartPaused=hasIssue(vault?.status)||hasIssue(vault?.anchorStatus)||hasIssue(data?.restartStatus);
+  const playable=connection==='Connected'&&!!vault&&isOpen(vault.status)&&anchorReady&&!restartPaused;
+  const canAsk=playable&&available.inference&&Number(player?.questionsLeft)>0;
+  const canGuess=playable&&available.inference&&available.payout&&Number(player?.guessesLeft)>0;
+  const canCreate=playable&&available.wallet&&available.payout;
   const openInvoice=invoice&&awaiting(invoice.status);
-  const clues=Array.isArray(player?.clues)?player.clues:[];
+  const clues=Array.isArray(player?.clues)?player.clues.filter(clue=>category(clue?.answer)):[];
   const used=Math.max(0,Math.min(5,5-Number(player?.questionsLeft||0)));
   const hasPack=clues.length>0||Number(player?.questionsLeft)>0||Number(player?.guessesLeft)>0;
   const fill=Number(vault?.seedZat)>0 ? Math.max(0,Math.min(100,Number(vault.seedZat)*100/(Number(vault.seedZat)+Math.max(0,Number(vault.bountyZat)||0)))) : 0;
@@ -128,12 +174,13 @@ function App(){
     <main className="shell">
       <div className="intro"><div className="eyebrow"><i/> SECTOR 20 · DEDUCTION PROTOCOL</div><h1>The Vault</h1><p>Ask five questions. Follow the clues. Name what the keeper hid.</p></div>
       <div className="game">
+        <div className="vaultStack">
         <section className={'hero '+(shake?'shake':'')} aria-label="Current vault">
           <div className="heroBar"><span className="plate">{vault?.id!=null?'VAULT #'+vault.id:'VAULT SYSTEM'}</span><span className="connection"><i className={connection==='Connected'?'online':''}/>{connection}</span></div>
           <div className="doorBackdrop" aria-hidden="true"><div className="door"><b/><span/></div></div>
-          {art&&<img className="heroImage" src="/media/vault-closed.jpg" onError={()=>setArt(false)} alt="" />}
+          {art&&<img className="heroImage" src="/media/20zec-hero-guardian-vault.jpg" onError={()=>setArt(false)} alt="" />}
           {clip&&!failedClip&&<video className="heroVideo" key={clip} src={clip} autoPlay muted playsInline onEnded={()=>setClip(null)} onError={()=>{setFailedClip(true);setClip(null);}} aria-hidden="true"/>}
-          <div className="heroTint" aria-hidden="true"/>
+          <div className="heroTint" aria-hidden="true"/><div className="heroSweep" aria-hidden="true"/><div className="heroSparks" aria-hidden="true"/>
           <div className="heroData">
             <div className="bounty"><span>VAULT BOUNTY</span><strong className={ledgerFlash?'pulse':''}>{money(vault?.bountyZat)}</strong><span>TAZ · TEST FUNDS</span></div>
             <div className="seed"><div><span>Next Vault Seed</span><b>{money(vault?.seedZat)} TAZ</b></div><div role="progressbar" aria-label="Next Vault Seed relative to vault pools" aria-valuenow={Math.round(fill)} className="meter"><span style={{width:fill+'%'}}/></div></div>
@@ -143,9 +190,18 @@ function App(){
             </div>
           </div>
         </section>
+          <form className="panel vaultFinal" onSubmit={event=>{event.preventDefault();if(canGuess&&bounded(guess).trim()&&address.trim())act('guess',{guess:bounded(guess).trim(),address:address.trim()},'Checking answer');}}>
+            <GuessBoard value={guess} onChange={setGuess} disabled={!canGuess||!!busy}/>
+            <label htmlFor="address">Your shielded Testnet receiving address</label><input id="address" value={address} onChange={e=>setAddress(e.target.value)} placeholder="utest1…" maxLength={800} autoComplete="off" spellCheck="false" disabled={!canGuess||!!busy} required/>
+            <button className="secondary guess" disabled={!canGuess||!guess.trim()||!address.trim()||!!busy}>Unlock vault</button>
+          </form>
+        </div>
         <section className="controls panel" aria-label="Play the vault">
           <div className="panelTop"><div><div className="eyebrow">01 / PLAYER CONSOLE</div><h2>Question Pack</h2></div><span className="tag">5 + 1</span></div>
           <div className="quota"><div><b>{player?.questionsLeft??'—'}</b><span>Questions left</span></div><div><b>{player?.guessesLeft??'—'}</b><span>Final attempts</span></div></div>
+          {restartPaused&&<p className="notice vaultPause" role="status">Vault paused for safe recovery after restart. New packs and answers are locked while the operator checks pending Testnet transactions.</p>}
+          {!restartPaused&&vault?.status==='payout_pending'&&<p className="notice vaultPause" role="status">The vault is sealed for settlement while the Testnet payout is confirmed.</p>}
+          {!restartPaused&&vault&&!anchorReady&&<p className="notice vaultPause" role="status">Waiting for the receiving wallet to confirm the shielded commitment anchor. This vault opens only after confirmation.</p>}
           {!available.inference&&data&&<p className="notice">Overpay inference is not connected.</p>}
           {!available.wallet&&data&&<p className="notice">The Testnet wallet is not connected. No payment can be credited.</p>}
           {available.wallet&&!available.payout&&<p className="notice">Question Packs are paused until Testnet payout is configured.</p>}
@@ -158,19 +214,20 @@ function App(){
             <button type="button" onClick={()=>act('invoice/check',txid.trim()?{txid:txid.trim()}: {},'Checking payment')} disabled={!!busy||!available.wallet||!validTxid}>Check Testnet payment</button>
           </div>}
           {!openInvoice&&<button type="button" className="pack" disabled={!!busy||!canCreate} onClick={()=>act('invoice',{},'Creating request')}>Get a Question Pack <span aria-hidden="true">↗</span></button>}
+          <div className="keeperScene" aria-label="Keeper dialogue">
+            {idleArt&&!reducerMotion()&&<video className="keeperIdle" src="/media/20zec-guardian-idle.mp4" autoPlay loop muted playsInline preload="metadata" aria-hidden="true" onError={()=>setIdleArt(false)}/>}
+            <span className="keeperVeil" aria-hidden="true"/>
+            <div className="keeperCaption"><div className="eyebrow">THE KEEPER</div><p>{busy==='Asking keeper'?'Checking your question…':'Yes, no, or not applicable.'}</p></div>
+          </div>
           <form onSubmit={event=>{event.preventDefault();if(canAsk&&question.trim())act('question',{question:question.trim()},'Asking keeper');}}>
             <label htmlFor="question">Ask the keeper</label><div className="formRow"><input id="question" value={question} onChange={e=>setQuestion(e.target.value)} placeholder="Is it something you can hold?" maxLength={350} autoComplete="off" disabled={!canAsk||!!busy} required/><button disabled={!canAsk||!question.trim()||!!busy}>Ask</button></div>
-          </form>
-          <form onSubmit={event=>{event.preventDefault();if(canGuess&&guess.trim()&&address.trim())act('guess',{guess:guess.trim(),address:address.trim()},'Checking answer');}}>
-            <label htmlFor="guess">Name the secret</label><input id="guess" value={guess} onChange={e=>setGuess(e.target.value)} placeholder="Your final answer" maxLength={240} autoComplete="off" disabled={!canGuess||!!busy} required/>
-            <label htmlFor="address">Your shielded Testnet receiving address</label><input id="address" value={address} onChange={e=>setAddress(e.target.value)} placeholder="utest1…" maxLength={800} autoComplete="off" spellCheck="false" disabled={!canGuess||!!busy} required/>
-            <button className="secondary guess" disabled={!canGuess||!guess.trim()||!address.trim()||!!busy}>Unlock vault</button>
           </form>
           <p className="feedback" role="status">{busy?busy+'…':message}</p>
         </section>
         <section className="panel notebook">
           <div className="eyebrow">02 / PRIVATE SESSION</div><h2>Clue notebook</h2>
-          {clues.length?<ol>{clues.map((clue,i)=><li key={i}><span>{clue.question}</span><b className={clue.answer?.toLowerCase()}>{labels[clue.answer]||clue.answer}</b></li>)}</ol>:<p className="muted">Your questions and the keeper’s answers will appear here.</p>}
+          {clues.length?<ol>{clues.map((clue,i)=><li key={i}><span>{clue.question}</span><b className={clue.answer?.toLowerCase()}>{labels[clue.answer]}</b></li>)}</ol>:<p className="muted">Your questions and the keeper’s answers will appear here.</p>}
+          <AnchorCard record={vault}/>
           {vault?.commitment&&<details><summary>Current vault commitment</summary><code>{vault.commitment}</code></details>}
         </section>
         <section className="panel ledger">
@@ -189,6 +246,7 @@ function App(){
       </div>
       {reveal&&<section className="panel reveal" aria-label="Last vault reveal"><div className="eyebrow">PROOF OF REVEAL</div><h2>Vault cracked</h2><p>{reveal.vaultId!=null?'Vault #'+reveal.vaultId+' · ':''}<strong>{reveal.secret}</strong></p>
         <p className={proof===false?'notice':'muted'}>{proof===true?'SHA-256 verified in this browser.':proof===false?'Commitment does not match this reveal.':proof===null?'SHA-256 verification needs a secure browser context.':'Verifying SHA-256…'}</p>
+        <AnchorCard record={reveal} past/>
         <details><summary>Reveal data</summary><dl><div><dt>Salt</dt><dd><code>{reveal.salt}</code></dd></div><div><dt>Prior commitment</dt><dd><code>{reveal.commitment}</code></dd></div></dl></details>
         {payoutUrl?<a className="button secondary" href={payoutUrl} target="_blank" rel="noopener noreferrer">{payoutConfirmed?'Confirmed Testnet payout':'View Testnet transaction'} ↗</a>:<p className="muted">{reveal.payoutStatus?'Testnet payout: '+niceStatus(reveal.payoutStatus):'No Testnet payout transaction reported yet.'}</p>}
       </section>}
