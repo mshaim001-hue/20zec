@@ -75,10 +75,12 @@ export function createDevtoolReader({cli, walletDir, maxReadLagBlocks=0, run = e
       check(scanned(db)===s.scannedHeight, 'wallet changed while reading; retry the read');
       const rows=db.prepare(
         'SELECT o.txid,o.output_pool,o.output_index,o.from_account_uuid,o.to_account_uuid, '+
-        'o.to_address,o.value,o.memo,t.mined_height,t.block,b.hash '+
+        'o.to_address,o.value,o.memo,o.is_change,t.mined_height,t.block,b.hash '+
         'FROM v_tx_outputs o JOIN transactions t ON t.id_tx=o.transaction_id '+
         'LEFT JOIN blocks b ON b.height=t.block '+
-        'WHERE o.output_pool IN (3,4) AND o.is_change=0 AND substr(o.memo,1,6)=? '+
+        'WHERE o.output_pool IN (3,4) AND substr(o.memo,1,6)=? '+
+        'AND (o.is_change=0 OR (o.is_change=1 AND o.to_address IS NOT NULL '+
+        'AND o.from_account_uuid IS NOT NULL AND o.from_account_uuid=o.to_account_uuid)) '+
         (txid ? 'AND o.txid=? ' : '') + 'LIMIT 5001',
       ).all(Buffer.from('20zec:'),...(txid?[Buffer.from(txid,'hex').reverse()]:[]));
       check(rows.length<=5000,'wallet history too large for demo');
@@ -88,6 +90,10 @@ export function createDevtoolReader({cli, walletDir, maxReadLagBlocks=0, run = e
         const complete=row.block!==null && row.mined_height===row.block && uint(row.block) &&
           row.block>0 && row.block<=s.scannedHeight && blockHash!==null;
         const memo=Buffer.from(row.memo).toString('utf8').replace(/\0+$/,'');
+        // SQLite may mark a deliberate wallet-internal self-send as change.
+        // Only lift that filter for a same-account anchor with a valid protocol memo;
+        // ordinary change, payouts, and payments do not get this exception.
+        if (row.is_change===1 && !/^20zec:anchor:v1:[a-z0-9_-]{1,96}:[a-f0-9]{64}:[a-z0-9_-]{1,96}$/i.test(memo)) return [];
         if (!txid || !UA.test(row.to_address??'') || !uint(row.value) || !uint(row.output_index) ||
             !/^20zec:(?:pack|anchor|bounty):[a-z0-9:_-]+$/i.test(memo)) return [];
         const common={txid,address:row.to_address,amountZat:row.value,memo,

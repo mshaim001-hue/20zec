@@ -70,3 +70,19 @@ test('requires a single Orchard receiver according to local decoder',async t=>{
   f.inspect('Zcash address\n - Network: testnet\n - Kind: Unified Address\n - Receivers:\n   - Orchard ('+address+')\n   - Transparent P2PKH (dummy)\n');
   await assert.rejects(f.reader.validateAddress(address),/not an Orchard-only/);
 });
+
+test('accepts a marked-as-change self anchor but excludes true change and marked pack/payout rows',async t=>{
+  const f=fixture(t);
+  const memo='20zec:anchor:v1:1:'+'b'.repeat(64)+':anchor-id';
+  f.db.prepare('UPDATE fixture_outputs SET is_change=1,memo=? WHERE output_index=7').run(Buffer.from(memo));
+  const put=f.db.prepare('INSERT INTO fixture_outputs VALUES (1,?,4,?,?,?,?,1000,?,1)');
+  put.run(stored,9,Buffer.alloc(16,1),Buffer.alloc(16,1),null,Buffer.from(memo));
+  put.run(stored,10,Buffer.alloc(16,1),Buffer.alloc(16,2),address,Buffer.from(memo));
+  put.run(stored,11,Buffer.alloc(16,1),Buffer.alloc(16,1),address,Buffer.from('20zec:pack:a:'+'1'.repeat(32)));
+  put.run(stored,12,Buffer.alloc(16,1),Buffer.alloc(16,1),address,Buffer.from('20zec:bounty:aa'));
+  put.run(stored,13,Buffer.alloc(16,1),Buffer.alloc(16,1),address,Buffer.from('20zec:anchor:v1:1:wrong:id'));
+  put.run(stored,14,Buffer.alloc(16,1),Buffer.alloc(16,1),address,Buffer.from([0xf6]));
+  const rows=await f.reader.transfers({txid});
+  assert.deepEqual(rows.map(r=>[r.direction,r.outputIndex,r.memo]),[['send',7,memo],['receive',7,memo]]);
+  for (const r of rows) assert.equal(r.confirmations,3);
+});
