@@ -23,3 +23,13 @@ Use a new demo database and don't load the old vault or copy its paid receipts.
 Tests in this branch use fixtures, not a real Testnet wallet. Enable an actual
 CLI driver only after checking it can supply the required fields and proves
 exact self-receipt and outgoing tracking.
+
+## zcash-devtool 8bb1378 reader
+The pinned reader uses the actual source layout in
+[zcash-devtool at 8bb1378](https://github.com/zcash/zcash-devtool/tree/8bb1378341765f2f0c88499a0b35581f24c905c1)
+and [zcash_client_sqlite 0.24.0](https://docs.rs/crate/zcash_client_sqlite/0.24.0).
+It checks the indexer's Testnet status, full local scan coverage, and uses
+parameterized read-only queries for 20ZEC wallet outputs. It rejects missing
+scanned blocks as confirmation evidence. It does not scan, create addresses,
+read the seed, or broadcast. The wallet operator must sync the wallet before
+verification. It has not yet been tested against Lumi's disposable wallet.
