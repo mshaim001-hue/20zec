@@ -61,7 +61,7 @@ test('recipient receipt unlocks once; notes private; settled inference recorded;
   await g.action(a,'question',{question:'Is it living?'});
   await g.action(a,'question',{question:'Is it living?'});
   assert.equal(g.snapshot(a).player.questionsLeft,4);
-  assert.deepEqual(g.snapshot(a).player.clues,[{question:'Is it living?',answer:'NO'}]);
+  assert.deepEqual(g.snapshot(a).player.clues,[{question:'Is it living?',answer:'NO',provider:'overpay'}]);
   assert.deepEqual(g.snapshot(b).player.clues,[]);
   assert.equal(g.snapshot(a).ledger.billedUsdMicros,20_000);
   assert.equal(g.snapshot(a).ledger.projectedMarginUsdMicros,380_000);
@@ -256,4 +256,57 @@ test('operator carries one confirmed receipt to one newly anchored vault and onl
   assert.equal(g.snapshot(stranger).player.questionsLeft,0);
   assert.equal(g.snapshot(stranger).invoice,null);
   assert.equal((await g.action(sid,'check',{txid})).ledger.receivedZat,10_000);
+});
+
+test('shows broad category before play; private clues show actual provider; projection excludes direct API', async t=>{
+  const h=harness(t), g=createGame(h.opts);
+  t.after(()=>g.close());
+  const a=g.session(), b=g.session();
+  h.opts.overpay.generateSecret=async()=>({secret:'brass compass',category:'OBJECT',provider:'overpay'});
+  h.opts.overpay.answerQuestion=async ({beforeFallback})=>{
+    beforeFallback();
+    return {answer:'YES',provider:'openai'};
+  };
+  h.opts.overpay.judgeGuess=async ({beforeFallback})=>{
+    beforeFallback();
+    return {correct:true,provider:'openai'};
+  };
+  await g.tick();
+  const first=g.snapshot(a);
+  assert.equal(first.vault.category,'OBJECT');
+  assert.equal(first.vault.generationProvider,'overpay');
+  assert(!JSON.stringify(first).includes('brass compass'));
+  await g.action(a,'invoice');
+  await g.action(a,'check');
+  const asked=await g.action(a,'question',{question:'Can it fit in a hand?'});
+  assert.equal(asked.player.questionsLeft,4);
+  assert.deepEqual(asked.player.clues,[{question:'Can it fit in a hand?',answer:'YES',provider:'openai'}]);
+  assert.deepEqual(g.snapshot(b).player.clues,[]);
+  assert.equal(asked.ledger.billedUsdMicros,0);
+  assert.equal(asked.ledger.projectedMarginUsdMicros,null);
+  const won=await g.action(a,'guess',{guess:'brass compass',address:joiner.address});
+  assert.equal(won.player.lastGuessProvider,'openai');
+  assert.equal(commitmentFor(won.lastReveal.secret,won.lastReveal.salt),first.vault.commitment);
+  assert.equal(won.vault.status,'payout_pending');
+  assert.equal(h.payouts(),0);
+  await g.tick();
+  assert.equal(h.payouts(),1);
+});
+
+test('restarting after ambiguous backup generation never sends a second paid request', async t=>{
+  const h=harness(t);
+  let attempts=0;
+  h.opts.overpay.generateSecret=async ({beforeFallback})=>{
+    beforeFallback();
+    attempts++;
+    throw new Error('lost provider reply');
+  };
+  const first=createGame(h.opts);
+  await assert.rejects(first.tick(),/keeper did not return/);
+  first.close();
+  const next=createGame(h.opts);
+  t.after(()=>next.close());
+  await assert.rejects(next.tick(),/already sent/);
+  assert.equal(attempts,1);
+  assert.equal(h.anchorCalls(),0);
 });

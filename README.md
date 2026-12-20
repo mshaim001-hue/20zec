@@ -1,42 +1,62 @@
-# 20ZEC
+# 20ZEC: The Vault
 
-A logic game for Zcash Build Weekend Kazakhstan. Use five private yes/no clues and a final attempt in an always-20-cell answer board to solve an AI vault. All payments and payouts are **public Zcash Testnet TAZ**: no real ZEC, currency conversion, or real-money balance.
+**Zcash Build Weekend Kazakhstan · Games & Entertainment · Zcash Testnet only**
 
-## Run the isolated build
+20ZEC is an AI deduction game. The Keeper picks a hidden answer and discloses a broad category. A Question Pack gives a player five private clues and one final guess on a 20-cell board. Zcash is used for three jobs: funding a pack with a shielded payment, anchoring the puzzle commitment before play, and settling an earned Testnet bounty. There is no real-money balance or Mainnet mode.
 
-Requires Node.js 24+ (tested on 26). Install using the lockfile:
+## 1. Team and provenance
+
+- Maxat Shaimardinov: project lead, game design and playtesting.
+- Luna and Lumi are AI assistants used for implementation, testing and operations, not registered human participants.
+
+20ZEC was built as a separate project during Build Weekend, not as a fork or continuation of Zcash Trust. AI assistance was used substantially for the UI, server, wallet integration, tests, documentation and draft demo assets. The project integrates React/Vite, Node.js and SQLite, QR generation, Zcash tooling, Overpay, and an optional server-side OpenAI adapter. See the lockfile for JavaScript dependencies and [LIGHTWALLET.md](LIGHTWALLET.md) for the wallet version and integration.
+
+## 2. Project and player flow
+
+1. The Keeper generates a short answer and an Object, Place, Phenomenon or Creature category. A shielded wallet self-transaction anchors the commitment before the vault opens.
+2. Open a private browser session and generate a ZIP-321 invoice/QR. Pay 0.01 test TAZ from a separate Testnet wallet. The receiving wallet checks the exact amount, address, encrypted memo and confirmations before the app grants the pack once.
+3. Ask up to five questions. The server only accepts categorical replies: YES, NO or INVALID. The clue notebook belongs to the player's browser session.
+4. A correct final attempt triggers public reveal and a shielded test bounty to the player's Testnet receiving address. The browser can verify the reveal against the earlier commitment; the server tracks broadcast and confirmation separately. The following vault uses the prior seed. See limitations below for which steps were verified live.
+
+A confirmed 0.01 TAZ pack allocates 0.005 to the Vault Bounty, 0.003 to the Next Vault Seed and 0.002 to the operator allocation. The ledger shows actual settled Overpay cost separately from test tokens. The USD margin line is a nominal scenario, not realized revenue, and is hidden when direct OpenAI usage is not included.
+
+## 3. Zcash integration and privacy boundary
+
+- The Node.js HTTP service handles the shared round and private cookie-based player sessions; the local application SQLite database tracks invoice claims, inference receipts and outgoing transaction intents. React presents the game and verifies the reveal with browser Web Crypto.
+- The prototype uses shielded Testnet transfers, [ZIP-321](https://zips.z.cash/zip-0321) and a local wallet backend: either [zecd](https://zecd.org/rpc/network.html), or a pinned Zcash lightwallet client documented in [LIGHTWALLET.md](LIGHTWALLET.md). The latter was used for the recorded live transaction evidence below.
+- The vault commitment is SHA-256 of **the UTF-8 answer followed immediately by the 64 lowercase hexadecimal salt characters**. The salt is generated from 32 random bytes. The wallet verifies the exact shielded anchor memo and matching sent and received output with at least two confirmations before play. An explorer can show transaction inclusion but cannot expose the shielded memo. This is not a public proof of the memo or of AI judgment.
+- Zcash protects the on-chain payment/memo details from the public. The relevant wallets can decrypt their own records. Browser clues are private from other players by application access control, not from the host operator. The inference provider receives the answer and the relevant question or guess; the host can inspect its own process. The app does not persist the unrevealed answer or salt. They only become publicly available on a successful game reveal.
+- Overpay is primary. If a configurable OpenAI backup is enabled, it can run only after Overpay definitively reports an upstream failure with a full refund and zero capture. Ambiguous, charged, malformed or timed-out primary requests do not trigger backup. Provider labels report which service handled each successful action.
+
+## 4. Installation
+
+Node.js 24 or later and npm are required. From a clean checkout:
 
     npm ci
     npm test
     npm run build
+
+No API keys, network transactions, or wallet files are required to run the automated tests.
+
+## 5. Running the project
+
     npm start
 
-The app binds to 127.0.0.1:3000 by default. Without real integration settings it shows the interface in unavailable mode; it does **not** fabricate a vault, payment, inference, or payout. Server configuration is documented in .env.example. Supply it as process environment, or explicitly use Node's --env-file with an untracked local environment file. On a hosted demo, use the secret store, a single server instance with a persistent private SQLite volume, HTTPS, and the exact PUBLIC_ORIGIN. Do not mount the wallet RPC, seed, or database into the public frontend.
+Open http://127.0.0.1:3000. Without configured services, the UI shows dependencies unavailable and cannot sell packs or fabricate a vault. An actual round requires a confirming Testnet wallet, disposable Testnet funds, and a capped server-side Overpay key. Use [.env.example](.env.example) and [LIGHTWALLET.md](LIGHTWALLET.md), with a separate payer wallet and a new app database. Keep the API keys and wallet signing material in local owner-only files or a secret store. Never point a demo at Mainnet.
 
-### Acceptance checklist
+The tested lightwallet implementation is explicitly loopback-only. Use it on a private machine with one game server using its wallet. Do not expose wallet RPC, signer files or SQLite. If the unrevealed process stops, the vault enters Recovery required. Do not restart the live demonstration merely to apply a patch.
 
-1. Create and fund **separate disposable** payer and recipient/payout wallet roles, Testnet only. Keep the receiving wallet private. The first Vault Bounty must be backed by the recipient/payout wallet, with additional spendable funds for fees and a confirming chain. Test the selected wallet and network before enabling payouts.
-2. Configure a same-wallet Orchard-only Testnet receiver for the vault-open memo. Enable anchor and payout explicitly only after verifying the same-pool balance covers the seed, reward and ZIP-317 fees. Use an expiring, spend-capped Overpay developer key funded by sponsor credits. Inference uses the official listing and merchant credits. Verify an actual delivered order and billed costs.
-3. Open the app and record the initial commitment and anchor transaction ID. The app does not open purchases until its recipient wallet verifies the exact anchor memo and required confirmations. Generate a ZIP-321 QR invoice for a Question Pack. Pay from the disposable payer, wait for confirmations, and verify it with the **receiving wallet** by address, amount and memo. A visible txid alone does not unlock a pack. The confirmed receipt may be consumed only once. Invoices target the current vault; do not pay a stale invoice after its vault closes. Late receipts require operator reconciliation.
-4. Ask private questions; only YES, NO or INVALID can reach the browser. Then solve the vault. Check the disclosed SHA-256 commitment of the exact UTF-8 string secret followed by a fixed 64-character lowercase hexadecimal salt, without whitespace or a separator. The commitment binds the selected secret; it is not a proof the AI judged every question fairly.
-5. Confirm the shielded Testnet payout separately (broadcast is not confirmation), then the next vault opens using the 30% seed. A lost payout acknowledgment is recovered from the wallet note, not by sending twice. Operator reconciliation is required if the wallet cannot establish the outcome.
+## 6. Testing and Testnet evidence
 
-## Threat model and verification
+- Run npm test for isolated fixtures covering invoices and replay protection, wallet/output checks, routing, self-anchor verification, reveal and payout recovery. Fixture tests do not send funds or turn a payout into a live result.
+- On the local Testnet demo, the team verified the complete **open vault → buy pack → ask questions** flow on commit f6d8d15. The player and operator used separate Testnet wallets.
+- [Anchor transaction](https://testnet.zecblock.com/tx/4563d83edc61734e29cbe982ace8cdaa753d4d3988b1c3d4ad0cf00ac784815c): the receiving wallet verified the shielded anchor and the app reported an open vault.
+- [Question Pack payment](https://testnet.zecblock.com/tx/ca743b216cdb30a4ba186b7882d4936e9dc335d5840d7ec377fe56635cf2c2fd): the operator wallet verified the exact 0.01 TAZ receipt at 16 confirmations. The app granted 5 questions and 1 attempt. After the first question the quota became 4/1; all five clues ultimately came from live Overpay, leaving 0/1.
+- In that run incoming memo hydration was done with a manual wallet enhancement. This review branch adds automatic enhancement with fixture coverage. That fix was not hot-applied to the running demo.
+- The optional Terra adapter was checked separately with a real categorical API response. The gameplay evidence above used Overpay, not the backup.
 
-- Before a vault opens, a shielded self-transaction on **Zcash Testnet** carries the versioned vault ID and its SHA-256 commitment in a memo. The app checks a wallet-owned receiving output and the matching sent output, exact memo, transaction block and confirmation threshold. It never puts the secret or salt on-chain before reveal.
-- An explorer can independently show that the transaction ID was mined. A public viewer can verify the revealed secret and salt against the commitment the app showed. The transaction ID alone cannot independently prove what the encrypted memo contains: the app's binding of memo to transaction is wallet-verified. This is not a publicly readable on-chain memo, a proof about the AI's inference, or trustless evidence against the server operator.
-- The unrevealed secret and salt are held only in application process memory, not logged, persisted in application SQLite, returned by APIs, or exposed through an admin view. Overpay receives the secret as needed to answer, and a privileged host operator may still inspect processes. Do not enable sensitive request logging, profiler dumps, or swap in a hardened deployment. Public reveal is stored only once the correct guess is accepted.
-- A process restart with an unrevealed vault changes it to **Recovery required** and blocks purchases and play. It does not silently recreate the secret or resubmit a payment. A narrow, offline operator carryover can reconcile one already-confirmed but unused receipt from an abandoned vault with no credited purchases or payout. It archives that vault, opens a separately anchored replacement, and grants the pack only after the wallet rechecks both the new anchor and the original receipt. There is no public carryover endpoint.
-- A remotely attested environment (such as Intel TDX or AWS Nitro Enclaves) is a future engineering option for reducing trust in host operators. No enclave, attestation, or mainnet support is implemented here.
+## 7. Limitations
 
-## Accounting
+No public URL, live correct guess, public game reveal, or confirmed live payout was demonstrated in that run. Those paths have isolated test coverage only. Zcash does not enforce gameplay or judge synonyms: the app and inference provider are trusted for that. The demo assumes a private host, one operator wallet instance and sufficient Testnet liquidity; it is not a production deployment.
 
-Every confirmed receipt allocates integer zatoshis 50% to Vault Bounty, 30% to Next Vault Seed, and 20% to operator allocation. The panel shows actual Overpay billed USD credits separately from testnet amounts. The projected margin applies the nominal $2 Question Pack scenario to the 20% allocation, minus actual billed credits; it is **not realized revenue or profit**. The first bounty is a separate configured seed.
-
-## Project status
-
-Unit and service tests use isolated fixtures to verify normal/exclusion paths. They are not live Overpay or Testnet receipts. Live acceptance and the event submission are separate gates. This is a new project, not a fork of Zcash Trust.
-
-- [Overpay inference listing and billing](https://overpay.com/docs/services/inference)
-- [ZIP-321 payment URI](https://zips.z.cash/zip-0321)
-- [zecd Testnet wallet RPC](https://zecd.org/rpc/network.html)
+See [the demo recording guide](docs/DEMO.md) and [the submission checklist](docs/SUBMISSION.md).
