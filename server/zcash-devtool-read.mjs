@@ -13,9 +13,11 @@ const hex = b => b instanceof Uint8Array && b.length === 32
 const exec = promisify(execFile);
 
 // Schema and presentation pinned to zcash-devtool 8bb1378 / zcash_client_sqlite 0.24.0.
-export function createDevtoolReader({cli, walletDir, run = exec} = {}) {
+export function createDevtoolReader({cli, walletDir, maxReadLagBlocks=0, run = exec} = {}) {
   check(typeof cli === 'string' && isAbsolute(cli) && typeof walletDir === 'string' && isAbsolute(walletDir),
     'explicit absolute executable and wallet directory are required');
+  check(Number.isSafeInteger(maxReadLagBlocks) && maxReadLagBlocks>=0 && maxReadLagBlocks<=2,
+    'invalid Testnet scan lag bound');
   const path = join(realpathSync(walletDir), 'data.sqlite');
   check(statSync(path).isFile(), 'wallet database is required');
   async function cmd(args) {
@@ -50,7 +52,8 @@ export function createDevtoolReader({cli, walletDir, run = exec} = {}) {
     check(info?.chain_name === 'test' && uint(info.chain_tip_height) && info.chain_tip_height > 0,
       'refusing non-Testnet or invalid indexer status');
     const scannedHeight=read(scanned);
-    return {network:'testnet',scannedHeight,tipHeight:info.chain_tip_height,synced:scannedHeight===info.chain_tip_height};
+    return {network:'testnet',scannedHeight,tipHeight:info.chain_tip_height,synced:uint(scannedHeight) && scannedHeight>0 && scannedHeight<=info.chain_tip_height &&
+      info.chain_tip_height-scannedHeight<=maxReadLagBlocks};
   }
   async function validateAddress(address) {
     check(typeof address === 'string' && UA.test(address), 'invalid Testnet address format');

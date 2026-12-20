@@ -21,9 +21,10 @@ const amount = (value, cap = 100_000_000) => {
 
 export function createLightwallet({driver, minConfirmations = 2, anchorAddress,
   anchorEnabled = false, payoutEnabled = false, anchorAmountZat = 1000,
-  maxAnchorZat = 1000, maxPayoutZat = 50_000_000} = {}) {
+  maxAnchorZat = 1000, maxPayoutZat = 50_000_000, maxReadLagBlocks = 0} = {}) {
   good(driver && typeof driver.status === 'function', 'missing local driver');
   good(uint(minConfirmations) && minConfirmations >= 2, 'at least two confirmations required');
+  good(uint(maxReadLagBlocks) && maxReadLagBlocks<=2, 'invalid scan freshness bound');
   amount(maxAnchorZat); amount(maxPayoutZat); amount(anchorAmountZat, maxAnchorZat);
   if (anchorEnabled) addr(anchorAddress);
 
@@ -31,7 +32,7 @@ export function createLightwallet({driver, minConfirmations = 2, anchorAddress,
     const s = await driver.status();
     good(s?.network === 'testnet', 'non-Testnet wallet refused');
     const ready = s.synced === true && uint(s.scannedHeight) && s.scannedHeight > 0 &&
-      uint(s.tipHeight) && s.scannedHeight === s.tipHeight;
+      uint(s.tipHeight) && s.scannedHeight<=s.tipHeight && s.tipHeight-s.scannedHeight<=maxReadLagBlocks;
     return {network:'testnet', ready, scannedHeight:s.scannedHeight};
   }
 

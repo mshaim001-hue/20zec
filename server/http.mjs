@@ -1,12 +1,14 @@
 import { createServer } from 'node:http';
 import { readFile, mkdir, stat } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
-import { resolve, extname, dirname } from 'node:path';
+import { resolve, extname, dirname, basename } from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
 import { createGame, GameError } from './game.mjs';
 import { createOverpay } from './overpay.mjs';
 import { createOpenAI, withOpenAIFallback } from './openai-fallback.mjs';
 import { createTestnetWallet } from './zcash-wallet.mjs';
+import { createLightwallet } from './lightwallet.mjs';
+import { createDevtoolSender } from './zcash-devtool-send.mjs';
 
 const types = { '.html':'text/html; charset=utf-8', '.js':'text/javascript; charset=utf-8',
   '.css':'text/css; charset=utf-8', '.json':'application/json', '.jpg':'image/jpeg',
@@ -122,10 +124,22 @@ async function main() {
   if(origin && !origin.startsWith('https://')) throw Error('Hosted preview requires HTTPS.');
   const overpayToken=await secret('OVERPAY_TOKEN');
   const walletURL=process.env.ZECD_RPC_URL;
+  const devtoolEnabled=process.env.TWENTY_ZEC_WALLET==='devtool';
+  if (devtoolEnabled && (walletURL || origin || (process.env.HOST && process.env.HOST!=='127.0.0.1'))) {
+    throw Error('The experimental Testnet devtool demo is loopback-only and must not share the zecd config.');
+  }
+  if (devtoolEnabled && (!process.env.TWENTY_ZEC_DB || !/^lightwallet-demo-[a-z0-9-]+\.sqlite$/.test(basename(dbPath)) ||
+      process.env.OVERPAY_RECOVERY_REFS || process.env.OVERPAY_RECOVERY_REFS_FILE)) {
+    throw Error('Use a separate lightwallet-demo-*.sqlite database without generation recovery.');
+  }
   const payoutEnabled=process.env.ZECD_PAYOUT_ENABLED==='1';
-  const maxPayoutZat=integer('ZECD_MAX_PAYOUT_ZAT',50_000_000);
+  const maxPayoutZat=integer('ZECD_MAX_PAYOUT_ZAT',devtoolEnabled?6_000_000:50_000_000);
+  if (devtoolEnabled && maxPayoutZat>6_000_000) throw Error('Local lightwallet demo cap is 0.06 TAZ.');
   const anchorEnabled=process.env.ZECD_ANCHOR_ENABLED==='1';
-  if((payoutEnabled || anchorEnabled) && !walletURL) throw Error('Testnet RPC is required for anchor or payout.');
+  if((payoutEnabled || anchorEnabled) && !walletURL && !devtoolEnabled) throw Error('Testnet RPC is required for anchor or payout.');
+  if(devtoolEnabled && (anchorEnabled || payoutEnabled) && process.env.ZCASH_DEVTOOL_BROADCAST_APPROVED!=='1') {
+    throw Error('Explicit Testnet devtool broadcast approval required.');
+  }
   if(anchorEnabled && !process.env.ZECD_ANCHOR_ADDRESS) throw Error('Configure a wallet-owned shielded Testnet anchor address.');
   const overpay=overpayToken ? createOverpay({token:overpayToken}) : null;
   const generationRecovery = await secret('OVERPAY_RECOVERY_REFS');
@@ -147,7 +161,16 @@ async function main() {
   const inference = withOpenAIFallback(overpay, openaiKey
     ? createOpenAI({apiKey:openaiKey, model:process.env.OPENAI_FALLBACK_MODEL,
       reasoningEffort:process.env.OPENAI_FALLBACK_REASONING_EFFORT}) : null);
-  const wallet=walletURL ? createTestnetWallet({url:walletURL,username:await secret('ZECD_RPC_USERNAME'),
+  const maxReadLagBlocks=devtoolEnabled?integer('ZCASH_DEVTOOL_SCAN_LAG',0):0;
+  const wallet=devtoolEnabled ? createLightwallet({
+    driver:createDevtoolSender({cli:process.env.ZCASH_DEVTOOL_CLI,walletDir:process.env.ZCASH_DEVTOOL_WALLET_DIR,
+      identity:process.env.ZCASH_DEVTOOL_IDENTITY_FILE,journalDir:process.env.ZCASH_DEVTOOL_JOURNAL,
+      enabled:process.env.ZCASH_DEVTOOL_BROADCAST_APPROVED==='1',autoSync:process.env.ZCASH_DEVTOOL_AUTO_SYNC==='1',
+      maxSendZat:maxPayoutZat,maxReadLagBlocks}),
+    minConfirmations:integer('ZECD_MIN_CONFIRMATIONS',2),payoutEnabled,anchorEnabled,maxPayoutZat,maxReadLagBlocks,
+    anchorAddress:process.env.ZECD_ANCHOR_ADDRESS,anchorAmountZat:integer('ZECD_ANCHOR_AMOUNT_ZAT',1000),
+    maxAnchorZat:integer('ZECD_MAX_ANCHOR_ZAT',1000),
+  }) : walletURL ? createTestnetWallet({url:walletURL,username:await secret('ZECD_RPC_USERNAME'),
     password:await secret('ZECD_RPC_PASSWORD'),minConfirmations:integer('ZECD_MIN_CONFIRMATIONS',2),
     payoutEnabled,maxPayoutZat,anchorEnabled,anchorAddress:process.env.ZECD_ANCHOR_ADDRESS,
     anchorAmountZat:integer('ZECD_ANCHOR_AMOUNT_ZAT',1000),maxAnchorZat:integer('ZECD_MAX_ANCHOR_ZAT',1000)}) : null;

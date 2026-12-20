@@ -33,3 +33,39 @@ parameterized read-only queries for 20ZEC wallet outputs. It rejects missing
 scanned blocks as confirmation evidence. It does not scan, create addresses,
 read the seed, or broadcast. The wallet operator must sync the wallet before
 verification. It has not yet been tested against Lumi's disposable wallet.
+
+## Local PCZT preflight and loopback demo
+Only use the pinned CLI and a dedicated funded Testnet operator wallet. This
+version's signer is restricted to Orchard inputs; an Ironwood output to an
+Orchard unified receiver may still be normal. Don't use a mainnet wallet or
+a shared human spending wallet. The local age identity must be an owner-only
+file, and must never be copied into this repo or Slack.
+
+Set these environment variables in the operator's local process, with real local
+paths and the wallet-owned Orchard-only Testnet receiver:
+
+- ZCASH_DEVTOOL_CLI, ZCASH_DEVTOOL_WALLET_DIR
+- ZCASH_DEVTOOL_IDENTITY_FILE, ZCASH_DEVTOOL_JOURNAL (a separate owner-only dir)
+- ZECD_ANCHOR_ADDRESS
+
+After syncing, run **node tools/devtool-anchor-preflight.mjs**. It prepares,
+proves, signs and checks the effects and txid of an exact 1,000-ZAT self-send.
+It never invokes broadcast, and removes all scratch files. A successful
+preflight does not prove on-chain acceptance.
+
+For an explicitly approved local test only, use a fresh demo database and set
+TWENTY_ZEC_WALLET=devtool, TWENTY_ZEC_DB=data/lightwallet-demo-unique.sqlite,
+HOST=127.0.0.1, PORT=16321, ZECD_ANCHOR_ENABLED=1, ZECD_PAYOUT_ENABLED=1,
+ZECD_MAX_PAYOUT_ZAT=6000000, ZCASH_DEVTOOL_BROADCAST_APPROVED=1,
+ZCASH_DEVTOOL_AUTO_SYNC=1 and ZCASH_DEVTOOL_SCAN_LAG=2. Set the normal server-only
+Overpay credentials, OVERPAY_MODEL=deepseek/deepseek-chat and OVERPAY_MAX_TOKENS=256;
+optional OpenAI backup still uses its own flags and credentials.
+Run npm ci, npm run build, then npm start. The devtool mode refuses PUBLIC_ORIGIN,
+external bind, a zecd RPC URL, old database names and recovery configuration.
+
+Use exactly one app instance and don't run other mutating commands on this demo
+wallet while it is running. The 2-block display lag is bounded; confirmations
+are calculated only from the **fully scanned local height**, never the newer tip.
+On an ambiguous send, reconcile by the exact memo and recorded txid. Don't
+delete the journal or resubmit. An isolated confirmed payment requires a
+separate payer and the prize requires the winner's own Testnet destination.
