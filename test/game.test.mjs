@@ -1,0 +1,149 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { createGame, commitmentFor } from '../server/game.mjs';
+import { createAppServer } from '../server/http.mjs';
+
+const joiner = { address: 'utest1fixture', amountZat:10_000, uri:'zcash:utest1fixture?amount=0.0001', memo:'fixture' };
+function harness(t, overrides={}) {
+  const root = mkdtempSync(join(tmpdir(),'20zec-tests-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  let generated=0, payouts=0, payoutsConfirmed=0;
+  let note='receipt:1', visible=true, lostDispatch=false;
+  const receipt=id=>({orderId:id, model:'fixture-only', billedUsdMicros:10_000, totalTokens:5});
+  const overpay={
+    generateSecret: async ({requestId})=>({secret:++generated===1?'brass compass':'paper sundial',receipt:receipt(requestId)}),
+    answerQuestion:async ({requestId,question})=>({answer:question.includes('living')?'NO':'YES',receipt:receipt(requestId)}),
+    judgeGuess:async ({requestId,guess})=>({correct:guess==='compass',receipt:receipt(requestId)}),
+  };
+  const wallet={
+    issueInvoice:async input=>({...joiner,amountZat:input.amountZat}),
+    verifyPayment:async ({invoice})=>visible?{state:'confirmed',noteId:note,amountZat:invoice.amountZat}:{state:'pending'},
+    validateAddress:async address=>address==='utest1fixture',
+    startPayout:async ()=>{payouts++;if(lostDispatch)throw Error('lost ack');return {opid:'test-op'};},
+    payoutStatus:async ()=>payoutsConfirmed?{state:'confirmed',txid:'c'.repeat(64)}:{state:'pending'},
+  };
+  const opts={dbPath:join(root,'vault.sqlite'),overpay,wallet,payoutEnabled:true,packZat:10_000,
+    initialBountyZat:20_000,qrFor:async()=>null,...overrides};
+  return {opts,payouts:()=>payouts,confirm:()=>{payoutsConfirmed++},hidden:()=>{visible=false},shown:()=>{visible=true},loseReply:()=>{lostDispatch=true},setNote:v=>{note=v}};
+}
+test('recipient receipt unlocks once; notes private; settled inference recorded; real game win rolls simulated vault',async t=>{
+  const h=harness(t);
+  const g=createGame(h.opts);
+  t.after(()=>g.close());
+  const a=g.session(), b=g.session();
+  assert.notEqual(a,b);
+  await g.tick();
+  const first=g.snapshot(a);
+  assert.equal(first.vault.bountyZat,20_000);
+  assert(!JSON.stringify(first).includes('brass compass'));
+  await assert.rejects(g.action(a,'question',{question:'Is it living?'}),/confirmed Question Pack/);
+  await g.action(a,'invoice');
+  h.hidden();
+  await assert.rejects(g.action(a,'check'),/confirmations/);
+  h.shown();
+  await g.action(a,'check');
+  const checked=await g.action(a,'check');
+  assert.equal(checked.player.questionsLeft,5);
+  assert.equal(checked.player.guessesLeft,1);
+  assert.equal(checked.vault.bountyZat,25_000);
+  assert.equal(checked.vault.seedZat,3_000);
+  assert.equal(checked.ledger.operatorZat,2_000);
+  await g.action(b,'invoice');
+  await assert.rejects(g.action(b,'check'),/already been credited/);
+  await g.action(a,'question',{question:'Is it living?'});
+  await g.action(a,'question',{question:'Is it living?'});
+  assert.equal(g.snapshot(a).player.questionsLeft,4);
+  assert.deepEqual(g.snapshot(a).player.clues,[{question:'Is it living?',answer:'NO'}]);
+  assert.deepEqual(g.snapshot(b).player.clues,[]);
+  assert.equal(g.snapshot(a).ledger.billedUsdMicros,20_000);
+  assert.equal(g.snapshot(a).ledger.projectedMarginUsdMicros,380_000);
+  const won=await g.action(a,'guess',{guess:'compass',address:joiner.address});
+  assert.equal(won.vault.status,'payout_pending');
+  assert.equal(commitmentFor(won.lastReveal.secret,won.lastReveal.salt),first.vault.commitment);
+  await g.tick();
+  assert.equal(h.payouts(),1);
+  assert.equal(g.snapshot(a).lastReveal.payoutStatus,'pending');
+  h.confirm();
+  await g.tick();
+  const next=g.snapshot(a);
+  assert.equal(h.payouts(),1);
+  assert.equal(next.vault.id,2);
+  assert.equal(next.vault.bountyZat,3000);
+  assert.equal(next.player.questionsLeft,0);
+  assert.equal(next.lastReveal.payoutStatus,'confirmed');
+  assert.equal(next.lastReveal.payoutTxid,'c'.repeat(64));
+});
+test('lost payout acknowledgement never dispatches again, even after restarting', async t=>{
+  const h=harness(t);
+  const a=createGame(h.opts), sid=a.session();
+  await a.tick();
+  await a.action(sid,'invoice');
+  await a.action(sid,'check');
+  await a.action(sid,'guess',{guess:'compass',address:joiner.address});
+  h.loseReply();
+  await a.tick();
+  a.close();
+  assert.equal(h.payouts(),1);
+  const b=createGame(h.opts); t.after(()=>b.close());
+  await b.tick();
+  assert.equal(h.payouts(),1);
+  assert.equal(b.snapshot(sid).vault.status,'payout_pending');
+  h.confirm();
+  await b.tick();
+  assert.equal(h.payouts(),1);
+  assert.equal(b.snapshot(sid).lastReveal.payoutStatus,'confirmed');
+});
+test('incorrect guess consumes attempt; next confirmed pack keeps private clues',async t=>{
+  const h=harness(t);
+  const g=createGame(h.opts); t.after(()=>g.close());
+  const sid=g.session();
+  await g.tick();
+  await g.action(sid,'invoice');
+  await g.action(sid,'check');
+  await g.action(sid,'question',{question:'Is it a tool?'});
+  const miss=await g.action(sid,'guess',{guess:'lamp',address:joiner.address});
+  assert.equal(miss.player.guessesLeft,0);
+  assert.equal(miss.player.lastGuessCorrect,false);
+  assert.equal(miss.vault.status,'open');
+  assert.equal(miss.lastReveal,null);
+  h.setNote('receipt:2');
+  await g.action(sid,'invoice');
+  const more=await g.action(sid,'check');
+  assert.equal(more.player.questionsLeft,9);
+  assert.equal(more.player.guessesLeft,1);
+  assert.equal(more.player.clues.length,1);
+  assert.equal(more.ledger.receivedZat,20_000);
+});
+test('HTTP fails closed without live configuration and rejects off-origin writes', async t=>{
+  const g=createGame({dbPath:':memory:'});
+  const server=createAppServer({game:g});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>server.close(()=>{g.close();resolve();})));
+  const base='http://127.0.0.1:'+server.address().port;
+  const req=await fetch(base+'/api/state');
+  const state=await req.json();
+  assert.equal(state.vault,null);
+  assert.deepEqual(state.available,{inference:false,wallet:false,payout:false});
+  const c=req.headers.get('set-cookie');
+  assert.match(c,/HttpOnly; SameSite=Strict/);
+  const headers={'Content-Type':'application/json',Cookie:c.split(';')[0]};
+  const opts={method:'POST',body:'{}'};
+  const off=await fetch(base+'/api/invoice',{...opts,headers:{...headers,Origin:'https://example.org'}});
+  assert.equal(off.status,403);
+  const closed=await fetch(base+'/api/invoice',{...opts,headers});
+  assert.equal(closed.status,409);
+});
+test('pack issuance reserves room under the Testnet payout cap',async t=>{
+  const h=harness(t,{maxPayoutZat:25_000});
+  const g=createGame(h.opts); t.after(()=>g.close());
+  await g.tick();
+  const a=g.session(), b=g.session();
+  await g.action(a,'invoice');
+  await assert.rejects(g.action(b,'invoice'),/payout limit/);
+  await g.action(a,'check');
+  assert.equal(g.snapshot(a).vault.bountyZat,25_000);
+  await assert.rejects(g.action(b,'invoice'),/payout limit/);
+});
